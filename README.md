@@ -48,15 +48,18 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 
 - Sign up (display name, unique username, email, password), login, logout, and sessions that stay signed in
 - Sidebar navigation: Home, Explore, Live, Clips, Channels, DMs, plus Notifications, Profile and Settings
-- Home feed with **For You** (all recent posts) and **Following** (posts from channels you've joined)
-- Writing posts into a channel, likes, and comments
-- Joining and leaving channels, channel pages with real member counts, and channel search
-- Explore: channels, plus a search through the 100 most recent posts
-- Your profile with your posts, and a basic Settings page
+- Linkable pages with working Back button (`#/u/<username>`, `#/c/<channel>`, `#/explore`, …)
+- Home feed with **For You** (all recent posts) and **Following** (people you follow + channels you've joined)
+- Writing posts (Ctrl + Enter publishes), likes, comments, and deleting your own posts and comments
+- Profiles for everyone: picture, display name, bio, website, join date, follower/following counts, posts and channels
+- Following and unfollowing people
+- Profile editing in Settings; pictures are cropped and shrunk in the browser and stored with the profile (no Firebase Storage needed)
+- Joining and leaving channels, channel pages with their own composer, real member counts, and channel search
+- Explore: new members, people search by username, channels, and a search through the 100 most recent posts
 
 ## Not built yet
 
-Live, Clips, DMs and Notifications have pages that say so plainly. Following individual people, editing your profile, avatars, image and video posts, creating new channels, and full search across all posts come in later phases.
+Live, Clips, DMs and Notifications have pages that say so plainly. Image and video posts, creating new channels, and full search across all posts come in later phases.
 
 The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match.
 
@@ -64,7 +67,8 @@ The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` 
 
 Passwords are handled by Firebase Authentication and never stored by this app. The Firebase config in `config.js` is public by design; the security rules are what protect the data:
 
-- Only signed-in users can read posts, comments, likes and memberships.
-- People can only create posts, comments, likes and memberships as themselves, and only edit their own profile.
+- Only signed-in users can read profiles, posts, comments, likes, follows and memberships.
+- People can only create posts, comments, likes, follows and memberships as themselves, only delete their own, and only edit their own profile.
+- Profile pictures must be small image data (JPEG/PNG/WebP, under ~150 KB); websites must be http(s) links.
 - Usernames are claimed in a separate collection so no two people can have the same one.
 - Like and comment counts can only change by one, in the same write as the like or comment itself.

@@ -1,9 +1,9 @@
 rules_version = '2';
 
 // RUNE Firestore security rules.
-// Everything is denied unless a rule below allows it. Users can only create
-// or change data that belongs to them, and like/comment counters can only
-// move by exactly one, in the same write as the like or comment itself.
+// Everything is denied unless a rule below allows it. Users can only create,
+// change or delete data that belongs to them, and like/comment counters can
+// only move by exactly one, in the same write as the like or comment itself.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -18,10 +18,15 @@ service cloud.firestore {
     }
     function validUsername(name) { return name is string && name.matches('^[a-z0-9_]{3,20}$'); }
     function validText(text, max) { return text is string && text.trim().size() >= 1 && text.size() <= max; }
+    // Profile pictures are small images resized in the browser (about 20–40 KB).
+    function validAvatar(a) {
+      return a == '' || (a is string && a.size() <= 150000 && a.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$'));
+    }
+    function validWebsite(w) { return w == '' || (w is string && w.size() <= 200 && w.matches('^https?://[^\\s<>"]+$')); }
 
     // ─── Profiles ──────────────────────────────────────────────────────────
     match /users/{userId} {
-      allow get: if signedIn();
+      allow read: if signedIn();
       allow create: if signedIn() && userId == uid()
         && request.resource.data.keys().hasOnly(['username', 'displayName', 'bio', 'createdAt'])
         && validUsername(request.resource.data.username)
@@ -31,9 +36,11 @@ service cloud.firestore {
         // The username must be claimed in the same write.
         && getAfter(doc(/usernames/$(request.resource.data.username))).data.uid == uid();
       allow update: if signedIn() && userId == uid()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio', 'avatar', 'website'])
         && validText(request.resource.data.displayName, 40)
-        && request.resource.data.bio is string && request.resource.data.bio.size() <= 280;
+        && request.resource.data.bio is string && request.resource.data.bio.size() <= 280
+        && validAvatar(request.resource.data.get('avatar', ''))
+        && validWebsite(request.resource.data.get('website', ''));
     }
 
     // One document per username, so two people can never claim the same one.
@@ -43,6 +50,19 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['uid'])
         && request.resource.data.uid == uid()
         && getAfter(doc(/users/$(uid()))).data.username == name;
+    }
+
+    // ─── Following people ──────────────────────────────────────────────────
+    match /follows/{followId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['followerId', 'followingId', 'createdAt'])
+        && request.resource.data.followerId == uid()
+        && request.resource.data.followingId != uid()
+        && followId == uid() + '_' + request.resource.data.followingId
+        && exists(doc(/users/$(request.resource.data.followingId)))
+        && request.resource.data.createdAt == request.time;
+      allow delete: if signedIn() && resource.data.followerId == uid();
     }
 
     // ─── Channel membership ────────────────────────────────────────────────
@@ -72,8 +92,10 @@ service cloud.firestore {
         && request.resource.data.likeCount == 0
         && request.resource.data.commentCount == 0;
 
+      allow delete: if signedIn() && resource.data.authorId == uid();
+
       // Counter updates, only alongside the matching like or comment write.
-      allow update: if signedIn() && (likeChange() || commentAdded());
+      allow update: if signedIn() && (likeChange() || commentAdded() || commentRemoved());
 
       function likeChange() {
         let likePath = doc(/likes/$(postId + '_' + uid()));
@@ -93,6 +115,15 @@ service cloud.firestore {
           && !exists(commentPath) && existsAfter(commentPath);
       }
 
+      function commentRemoved() {
+        let commentId = request.resource.data.lastRemovedCommentId;
+        let commentPath = doc(/posts/$(postId)/comments/$(commentId));
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount', 'lastRemovedCommentId'])
+          && request.resource.data.commentCount == resource.data.commentCount - 1
+          && commentId is string
+          && exists(commentPath) && !existsAfter(commentPath);
+      }
+
       match /comments/{commentId} {
         allow read: if signedIn();
         allow create: if signedIn()
@@ -104,6 +135,9 @@ service cloud.firestore {
           && request.resource.data.createdAt == request.time
           && getAfter(doc(/posts/$(postId))).data.lastCommentId == commentId
           && getAfter(doc(/posts/$(postId))).data.commentCount == get(doc(/posts/$(postId))).data.commentCount + 1;
+        allow delete: if signedIn() && resource.data.authorId == uid()
+          && getAfter(doc(/posts/$(postId))).data.lastRemovedCommentId == commentId
+          && getAfter(doc(/posts/$(postId))).data.commentCount == get(doc(/posts/$(postId))).data.commentCount - 1;
       }
     }
 
@@ -117,9 +151,11 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && getAfter(doc(/posts/$(request.resource.data.postId))).data.likeCount
            == get(doc(/posts/$(request.resource.data.postId))).data.likeCount + 1;
+      // A like can also be removed after its post was deleted.
       allow delete: if signedIn() && resource.data.uid == uid()
-        && getAfter(doc(/posts/$(resource.data.postId))).data.likeCount
-           == get(doc(/posts/$(resource.data.postId))).data.likeCount - 1;
+        && (!exists(doc(/posts/$(resource.data.postId)))
+            || getAfter(doc(/posts/$(resource.data.postId))).data.likeCount
+               == get(doc(/posts/$(resource.data.postId))).data.likeCount - 1);
     }
   }
 }
