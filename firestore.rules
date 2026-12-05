@@ -82,17 +82,42 @@ service cloud.firestore {
       allow read: if signedIn();
 
       allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'channelId', 'body', 'createdAt', 'likeCount', 'commentCount'])
+        && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'channelId', 'body', 'createdAt', 'likeCount', 'commentCount', 'media', 'kind'])
         && request.resource.data.authorId == uid()
         && request.resource.data.authorUsername == get(doc(/users/$(uid()))).data.username
         && request.resource.data.authorName == get(doc(/users/$(uid()))).data.displayName
         && request.resource.data.channelId in channelIds()
-        && validText(request.resource.data.body, 5000)
+        && validBodyAndMedia(request.resource.data)
         && request.resource.data.createdAt == request.time
         && request.resource.data.likeCount == 0
         && request.resource.data.commentCount == 0;
 
       allow delete: if signedIn() && resource.data.authorId == uid();
+
+      // Text-only posts need text. Photo posts have 1–4 photos and clips one
+      // video; for those the text is optional. Files live in Cloudflare R2
+      // under media/<author uid>/, so a post can only point at its author's files.
+      function validBodyAndMedia(d) {
+        return (!d.keys().hasAny(['media', 'kind']) && validText(d.body, 5000))
+          || (d.keys().hasAll(['media', 'kind'])
+              && d.body is string && d.body.size() <= 5000
+              && d.media is list
+              && ((d.kind == 'clip' && d.media.size() == 1 && mediaItem(d.media[0], 'video'))
+               || (d.kind == 'photo' && d.media.size() >= 1 && d.media.size() <= 4
+                   && mediaItem(d.media[0], 'image')
+                   && (d.media.size() < 2 || mediaItem(d.media[1], 'image'))
+                   && (d.media.size() < 3 || mediaItem(d.media[2], 'image'))
+                   && (d.media.size() < 4 || mediaItem(d.media[3], 'image')))));
+      }
+      function mediaItem(m, type) {
+        return m is map
+          && m.keys().hasOnly(['key', 'type', 'w', 'h'])
+          && m.type == type
+          && m.key is string
+          && m.key.matches('media/' + uid() + '/[a-f0-9]{32}[.]' + (type == 'image' ? 'jpg' : '(mp4|mov|webm)'))
+          && m.w is int && m.w > 0 && m.w <= 10000
+          && m.h is int && m.h > 0 && m.h <= 10000;
+      }
 
       // Counter updates, only alongside the matching like or comment write.
       allow update: if signedIn() && (likeChange() || commentAdded() || commentRemoved());

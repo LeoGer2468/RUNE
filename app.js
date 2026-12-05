@@ -12,6 +12,15 @@ const LONG_POST = 600;     // characters before a post is shown as long-form
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const AVATAR_PX = 256;
 const AVATAR_MAX_CHARS = 150000; // must match validAvatar() in firestore.rules
+// Photos and clips (stored in Cloudflare R2 through the media Worker; see worker/).
+const MAX_PHOTOS = 4;
+const PHOTO_EDGE = 2048;            // longest side after resizing
+const PHOTO_INPUT_MAX = 30 * 1024 * 1024;
+const CLIP_MAX_BYTES = 50 * 1024 * 1024; // must match the Worker
+const CLIP_MAX_SECONDS = 60;
+const CLIP_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
+const MEDIA_KEY_RE = /^media\/[A-Za-z0-9]{1,128}\/[a-f0-9]{32}\.(jpg|mp4|mov|webm)$/;
+const CLIPS_LIMIT = 30;
 
 // The starting channels. Must match channelIds() in firestore.rules.
 const CHANNELS = [
@@ -39,6 +48,9 @@ let authMode = "signup";
 let feedMode = "for-you";
 let profileTab = "posts";
 let renderToken = 0;
+let mediaBase = "";         // media Worker URL from config.js; "" = photos and clips are off
+let pendingMedia = [];      // files attached in the composer: { blob, type, kind, w, h, url }
+const postCache = new Map(); // id -> post, for things like deleting a post's files
 
 /* ─── Icons (24px line icons, drawn for RUNE) ─────────────────────────── */
 const ICONS = {
@@ -56,7 +68,9 @@ const ICONS = {
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1-1"/>',
   user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5a7 7 0 0 1 14 0"/>',
   send: '<path d="M4.5 12 19.5 5l-4 14-3.5-5.5z"/><path d="m12 13.5 7.5-8.5"/>',
-  calendar: '<rect x="4" y="5.5" width="16" height="14" rx="1.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>'
+  calendar: '<rect x="4" y="5.5" width="16" height="14" rx="1.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>',
+  image: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.6"/><path d="m4.5 17.5 5-5 3.5 3.5 2.5-2.5 4 4"/>',
+  close: '<path d="m7 7 10 10M17 7 7 17"/>'
 };
 const icon = (name) =>
   `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
@@ -137,6 +151,7 @@ async function boot() {
       import(`${SDK}/firebase-auth.js`),
       import(`${SDK}/firebase-firestore.js`)
     ]);
+    if (typeof cfg.mediaUrl === "string" && /^https?:\/\/[^\s"'<>]+$/.test(cfg.mediaUrl)) mediaBase = cfg.mediaUrl.replace(/\/+$/, "");
     const instance = app.initializeApp(fbConfig);
     fb = { ...auth, ...store, auth: auth.getAuth(instance), db: store.getFirestore(instance) };
     // Local development against the Firebase Emulator Suite (see README).
@@ -494,7 +509,28 @@ function authorOf(p) {
   return profiles.get(p.authorId) || { id: p.authorId, displayName: p.authorName, username: p.authorUsername };
 }
 
+const mediaSrc = (key) => (mediaBase && typeof key === "string" && MEDIA_KEY_RE.test(key) ? `${mediaBase}/${key}` : "");
+const validMedia = (p) => (Array.isArray(p.media) ? p.media.filter((m) => mediaSrc(m?.key)) : []);
+const dims = (m) => (Number.isInteger(m.w) && Number.isInteger(m.h) && m.w > 0 && m.h > 0 ? `width="${m.w}" height="${m.h}"` : "");
+
+function mediaHTML(p) {
+  const media = validMedia(p);
+  if (!media.length) {
+    // Media exists but this copy of RUNE has no media server configured.
+    return Array.isArray(p.media) && p.media.length ? `<p class="media-missing">This post has ${p.kind === "clip" ? "a clip" : "photos"} that can't be shown right now.</p>` : "";
+  }
+  if (p.kind === "clip" || media[0].type === "video") {
+    const m = media[0];
+    // No autoplay and no loop: clips play when you press play, and stop at the end.
+    return `<div class="post-media clip${m.h > m.w ? " portrait" : ""}"><video src="${escapeHTML(mediaSrc(m.key))}#t=0.1" ${dims(m)} controls playsinline preload="metadata"></video></div>`;
+  }
+  return `<div class="post-media photos n${media.length}">${media
+    .map((m) => `<a href="${escapeHTML(mediaSrc(m.key))}" target="_blank" rel="noopener"><img src="${escapeHTML(mediaSrc(m.key))}" ${dims(m)} alt="" loading="lazy" decoding="async"></a>`)
+    .join("")}</div>`;
+}
+
 function postHTML(p) {
+  postCache.set(p.id, p);
   const long = p.body.length > LONG_POST;
   const channel = channels.find((c) => c.id === p.channelId);
   const a = authorOf(p);
@@ -509,8 +545,9 @@ function postHTML(p) {
         <span class="sep">·</span>
         <time datetime="${p.created.toISOString()}" title="${p.created.toLocaleString()}">${timeAgo(p.created)}</time>
       </div>
-      <div class="post-content${long ? " clamped" : ""}">${escapeHTML(p.body)}</div>
+      ${p.body ? `<div class="post-content${long ? " clamped" : ""}">${escapeHTML(p.body)}</div>` : ""}
       ${long ? `<button class="text-button read-more" data-expand="${p.id}">Continue reading</button>` : ""}
+      ${mediaHTML(p)}
       <div class="post-actions">
         <button class="post-action ${p.liked ? "liked" : ""}" data-like="${p.id}" aria-pressed="${p.liked}">${icon("heart")}<span>${plural(p.likeCount, "like")}</span></button>
         <button class="post-action" data-comment-toggle="${p.id}" aria-expanded="false">${icon("reply")}<span>${plural(p.commentCount, "comment")}</span></button>
@@ -537,17 +574,29 @@ function postList(posts, emptyTitle, emptyDesc, max = FEED_LIMIT) {
   return `<div class="post-list">${posts.map(postHTML).join("")}</div><p class="feed-end">${end}</p>`;
 }
 
-function composerHTML(fixedChannel = null) {
+function composerHTML(fixedChannel = null, { clipsOnly = false } = {}) {
+  pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
+  pendingMedia = [];
+  const accept = clipsOnly ? CLIP_TYPES.join(",") : ["image/jpeg", "image/png", "image/webp", ...CLIP_TYPES].join(",");
+  // The attach button only exists when a media server is configured.
+  const attach = mediaBase
+    ? `<label class="attach-button" title="${clipsOnly ? "Choose a video" : "Add photos or a video"}">${icon(clipsOnly ? "clips" : "image")}<span>${clipsOnly ? "Choose video" : "Photo / video"}</span>
+        <input type="file" id="media-input" accept="${accept}" ${clipsOnly ? "" : "multiple"} hidden></label>`
+    : "";
   const picker = fixedChannel
     ? `<input type="hidden" id="post-channel" value="${escapeHTML(fixedChannel.id)}"><span class="channel-pick">Posting in <strong># ${escapeHTML(fixedChannel.name)}</strong></span>`
     : `<label class="channel-pick">Post in <select id="post-channel">${channels
         .map((c) => `<option value="${escapeHTML(c.id)}" ${c.id === "general" ? "selected" : ""}># ${escapeHTML(c.name)}</option>`)
         .join("")}</select></label>`;
-  return `<form class="composer" id="composer">
+  const placeholder = clipsOnly ? "Say something about your clip (optional)" : fixedChannel ? "Start a conversation…" : "What's worth sharing?";
+  return `<form class="composer" id="composer"${clipsOnly ? " data-clips-only" : ""}>
     ${avatar(me)}
     <div class="composer-body">
-      <textarea id="post-text" placeholder="${fixedChannel ? "Start a conversation…" : "What's worth sharing?"}" maxlength="5000" rows="2" aria-label="Write a post"></textarea>
+      <textarea id="post-text" placeholder="${placeholder}" maxlength="5000" rows="2" aria-label="Write a post"></textarea>
+      <div class="composer-media" id="composer-media" hidden></div>
+      <p class="composer-error" id="composer-error" role="alert"></p>
       <div class="composer-footer">
+        ${attach}
         ${picker}
         <span class="composer-hint" id="char-count">Ctrl + Enter to publish</span>
         <button class="primary" type="submit">Publish</button>
@@ -555,6 +604,151 @@ function composerHTML(fixedChannel = null) {
     </div>
   </form>`;
 }
+
+/* ─── Photos and clips ────────────────────────────────────────────────── */
+function composerError(msg = "") {
+  const el = $("#composer-error");
+  if (el) el.textContent = msg;
+}
+
+// Shrinks a photo to at most PHOTO_EDGE px and re-encodes it as JPEG. This
+// also drops the photo's hidden metadata (camera details and GPS location).
+async function resizePhoto(file) {
+  if (file.size > PHOTO_INPUT_MAX) throw new Error("That photo is too large (limit 30 MB).");
+  let source;
+  try {
+    source = await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch {
+    throw new Error("That photo couldn't be read. Try a JPEG or PNG.");
+  }
+  const scale = Math.min(1, PHOTO_EDGE / Math.max(source.width, source.height));
+  const w = Math.round(source.width * scale), h = Math.round(source.height * scale);
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff"; // transparent PNGs get a white background
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(source, 0, 0, w, h);
+  source.close?.();
+  const blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.86));
+  if (!blob) throw new Error("That photo couldn't be processed.");
+  return { blob, type: "image/jpeg", kind: "image", w, h, url: URL.createObjectURL(blob) };
+}
+
+// Checks a video's length and that this browser can play it.
+function readVideo(file) {
+  if (!CLIP_TYPES.includes(file.type)) return Promise.reject(new Error("Clips can be MP4, MOV or WebM videos."));
+  if (file.size > CLIP_MAX_BYTES) return Promise.reject(new Error("That video is too large (limit 50 MB)."));
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    v.muted = true;
+    v.onloadedmetadata = () => {
+      // Some recorded WebM files don't state their length; seeking far ahead makes the browser work it out.
+      if (v.duration === Infinity && !v.dataset.probed) {
+        v.dataset.probed = "1";
+        v.ondurationchange = () => { if (isFinite(v.duration)) { v.ondurationchange = null; v.onloadedmetadata(); } };
+        v.currentTime = 1e7;
+        return;
+      }
+      if (!v.videoWidth || !isFinite(v.duration)) {
+        URL.revokeObjectURL(url);
+        return reject(new Error("That video can't be played in browsers. Try exporting it as MP4."));
+      }
+      if (v.duration > CLIP_MAX_SECONDS + 0.5) {
+        URL.revokeObjectURL(url);
+        return reject(new Error(`Clips can be up to ${CLIP_MAX_SECONDS} seconds long. This one is ${Math.round(v.duration)} seconds.`));
+      }
+      resolve({ blob: file, type: file.type, kind: "video", w: v.videoWidth, h: v.videoHeight, url });
+    };
+    v.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("That video can't be played in browsers. Try exporting it as MP4."));
+    };
+    setTimeout(() => reject(new Error("That video took too long to read. Try exporting it as MP4.")), 15000);
+    v.src = url;
+  });
+}
+
+async function addMedia(files) {
+  composerError();
+  const clipsOnly = "clipsOnly" in ($("#composer")?.dataset || {});
+  const videos = files.filter((f) => f.type.startsWith("video/"));
+  const photos = files.filter((f) => f.type.startsWith("image/"));
+  try {
+    if (videos.length) {
+      if (videos.length > 1 || photos.length) throw new Error("A post can have up to 4 photos or one video, not both.");
+      const v = await readVideo(videos[0]);
+      pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
+      pendingMedia = [v];
+    } else if (photos.length && !clipsOnly) {
+      if (pendingMedia.some((m) => m.kind === "video")) {
+        pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
+        pendingMedia = [];
+      }
+      const room = MAX_PHOTOS - pendingMedia.length;
+      if (photos.length > room) throw new Error(`A post can have up to ${MAX_PHOTOS} photos.`);
+      for (const f of photos) pendingMedia.push(await resizePhoto(f));
+    } else if (files.length) {
+      throw new Error(clipsOnly ? "Choose a video for your clip." : "That file type isn't supported.");
+    }
+  } catch (err) {
+    composerError(err.message);
+  }
+  renderComposerMedia();
+}
+
+function renderComposerMedia() {
+  const box = $("#composer-media");
+  if (!box) return;
+  box.hidden = !pendingMedia.length;
+  box.className = `composer-media${pendingMedia[0]?.kind === "video" ? " has-video" : ""}`;
+  box.innerHTML = pendingMedia
+    .map((m, i) => `<div class="media-thumb">
+      ${m.kind === "video" ? `<video src="${m.url}" muted playsinline preload="metadata"></video>` : `<img src="${m.url}" alt="">`}
+      <button type="button" class="media-remove" data-remove-media="${i}" aria-label="Remove">${icon("close")}</button>
+    </div>`)
+    .join("");
+}
+
+// Uploads one file to the media Worker and returns its storage key.
+async function uploadFile(item, onProgress) {
+  const token = await fb.auth.currentUser.getIdToken();
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", `${mediaBase}/upload`);
+    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.setRequestHeader("Content-Type", item.type);
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status === 201 && data.key && MEDIA_KEY_RE.test(data.key)) resolve(data.key);
+      else reject(new Error(data.error || "The upload failed. Please try again."));
+    };
+    xhr.onerror = () => reject(new Error("Can't reach the media server. Check your connection and try again."));
+    xhr.send(item.blob);
+  });
+}
+
+// Best effort: files left behind only cost storage, never show up anywhere.
+async function deleteMedia(keys) {
+  if (!mediaBase || !keys.length) return;
+  try {
+    const token = await fb.auth.currentUser.getIdToken();
+    await Promise.all(keys.filter((k) => MEDIA_KEY_RE.test(k)).map((k) =>
+      fetch(`${mediaBase}/${k}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } })));
+  } catch (e) {
+    console.warn("Couldn't delete media", e);
+  }
+}
+
+// Only one video plays at a time.
+document.addEventListener("play", (e) => {
+  if (e.target.tagName !== "VIDEO") return;
+  $$("video").forEach((v) => v !== e.target && !v.paused && v.pause());
+}, true);
 
 /* ─── Home ────────────────────────────────────────────────────────────── */
 async function renderHome() {
@@ -867,7 +1061,21 @@ async function saveProfile(form) {
 /* ─── Sections that aren't built yet ──────────────────────────────────── */
 const notYet = (title, desc) => `${pageHead(title, "")}<div class="not-yet"><p class="eyebrow">NOT BUILT YET</p><p>${desc}</p></div>`;
 const renderLive = async () => notYet("Live", "Livestreams and live chat will live here. This needs streaming infrastructure and is planned for a later phase.");
-const renderClips = async () => notYet("Clips", "Short videos, watched in sessions that end — no endless autoplay. Planned for a later phase.");
+/* ─── Clips ───────────────────────────────────────────────────────────── */
+async function renderClips() {
+  if (!mediaBase) return notYet("Clips", "Short videos need media storage, which isn't connected to this copy of RUNE yet. Setup steps are in the README.");
+  const clips = await fetchPosts([[fb.where("kind", "==", "clip")]], CLIPS_LIMIT);
+  const end = clips && clips.length === CLIPS_LIMIT
+    ? `That's the ${CLIPS_LIMIT} newest clips. Older ones are on people's profiles and in channels.`
+    : "That's every clip for now.";
+  let list;
+  if (clips === null) list = empty("Couldn't load clips", "Check your connection and try again.");
+  else if (!clips.length) list = empty("No clips yet", "Post the first one: a video up to a minute long.");
+  else list = `<div class="post-list clip-list">${clips.map(postHTML).join("")}</div><p class="feed-end">${end}</p>`;
+  return `${pageHead("Clips", `Short videos, up to ${CLIP_MAX_SECONDS} seconds. Nothing plays until you press play.`)}
+  ${composerHTML(null, { clipsOnly: true })}
+  ${list}`;
+}
 
 /* ─── Single post ─────────────────────────────────────────────────────── */
 async function renderPost(postId) {
@@ -915,7 +1123,8 @@ async function renderNotifications() {
       text = n.type === "like" ? `${who} liked your post` : `${who} replied to your post`;
       link = `#/p/${encodeURIComponent(n.postId)}`;
       if (n.type === "comment" && replies.has(n.commentId)) detail = `<p class="note-quote">${snippet(replies.get(n.commentId))}</p>`;
-      detail += post ? `<p class="note-snippet">${snippet(post.body)}</p>` : `<p class="note-snippet muted">This post was deleted.</p>`;
+      const postText = post && (post.body || (post.kind === "clip" ? "A clip" : "Photos"));
+      detail += post ? `<p class="note-snippet">${snippet(postText)}</p>` : `<p class="note-snippet muted">This post was deleted.</p>`;
     }
     return `<li class="note${n.read ? "" : " unread"}">
       <a class="note-link" href="${link}">
@@ -1110,6 +1319,12 @@ page.addEventListener("click", (e) => {
   else if (d.follow) toggleFollow(t);
   else if (d.deletePost) { if (confirmed(t)) deletePost(t); }
   else if (d.deleteComment) { if (confirmed(t, "Delete?")) deleteComment(t); }
+  else if (d.removeMedia) {
+    const [m] = pendingMedia.splice(Number(d.removeMedia), 1);
+    if (m) URL.revokeObjectURL(m.url);
+    composerError();
+    renderComposerMedia();
+  }
   else if (d.expand) {
     const clamped = t.previousElementSibling.classList.toggle("clamped");
     t.textContent = clamped ? "Continue reading" : "Show less";
@@ -1128,6 +1343,11 @@ page.addEventListener("click", (e) => {
 });
 
 page.addEventListener("change", async (e) => {
+  if (e.target.id === "media-input") {
+    const files = [...e.target.files];
+    e.target.value = "";
+    return addMedia(files);
+  }
   if (e.target.id !== "avatar-input") return;
   const file = e.target.files[0];
   e.target.value = "";
@@ -1167,19 +1387,47 @@ page.addEventListener("submit", async (e) => {
   if (f.id === "composer") {
     const text = $("#post-text");
     const body = text.value.trim();
-    if (!body) return text.focus();
+    const items = [...pendingMedia];
+    const clipsOnly = "clipsOnly" in f.dataset;
+    if (clipsOnly && !items.length) return composerError("Choose a video for your clip.");
+    if (!body && !items.length) return text.focus();
+    composerError();
     btn.disabled = true;
+    f.classList.add("busy");
+    const uploaded = [];
     try {
-      await addDoc(collection(db, "posts"), {
+      // Upload files one at a time, showing overall progress on the button.
+      const total = items.reduce((s, m) => s + m.blob.size, 0);
+      let done = 0;
+      for (const m of items) {
+        const key = await uploadFile(m, (frac) => {
+          btn.textContent = `Uploading ${Math.min(99, Math.round(((done + frac * m.blob.size) / total) * 100))}%`;
+        });
+        done += m.blob.size;
+        uploaded.push({ key, type: m.kind, w: m.w, h: m.h });
+      }
+      if (items.length) btn.textContent = "Publishing…";
+      const post = {
         authorId: me.id, authorUsername: me.username, authorName: me.displayName,
         channelId: $("#post-channel").value, body,
         createdAt: serverTimestamp(), likeCount: 0, commentCount: 0
-      });
-      toast("Post published");
+      };
+      if (uploaded.length) {
+        post.media = uploaded;
+        post.kind = uploaded[0].type === "video" ? "clip" : "photo";
+      }
+      await addDoc(collection(db, "posts"), post);
+      pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
+      pendingMedia = [];
+      toast(post.kind === "clip" ? "Clip published" : "Post published");
       renderPage();
     } catch (err) {
-      fail(err, "Your post couldn't be published.");
+      deleteMedia(uploaded.map((u) => u.key));
+      if (err instanceof Error && !err.code) composerError(err.message);
+      else fail(err, "Your post couldn't be published.");
       btn.disabled = false;
+      btn.textContent = "Publish";
+      f.classList.remove("busy");
     }
   } else if (f.dataset.comment) {
     const postId = f.dataset.comment;
@@ -1287,6 +1535,7 @@ async function deletePost(btn) {
   btn.disabled = true;
   try {
     await fb.deleteDoc(fb.doc(fb.db, "posts", postId));
+    deleteMedia(validMedia(postCache.get(postId) || {}).map((m) => m.key));
     const article = btn.closest(".post");
     article.classList.add("removing");
     setTimeout(() => article.remove(), 180);

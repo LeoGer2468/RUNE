@@ -34,6 +34,33 @@ Only the site files (`index.html`, `app.js`, `styles.css`, `config.js`) are publ
 
    Then visit http://localhost:8000. The app has to run from a local server: opening `index.html` directly from disk won't work, because browsers block JavaScript modules on `file://` pages.
 
+## Photos and clips (Cloudflare R2)
+
+Photos and videos are stored in Cloudflare R2, behind a small Cloudflare Worker in [`worker/`](worker/). The Worker checks each upload's Firebase sign-in, only accepts JPEG photos and MP4/MOV/WebM videos (checking the file contents, not just the name), limits videos to 50 MB and each person to 300 MB in total, and lets people delete only their own files. Photos are resized in the browser to at most 2048 px, which also strips their location data.
+
+R2's free tier covers 10 GB of storage, and serving files to viewers is free. Until `mediaUrl` is set in `config.js`, photo and video posts are switched off and the Clips page says so.
+
+1. Create a Cloudflare account at https://dash.cloudflare.com/sign-up.
+2. In the dashboard, open **R2 Object Storage** and subscribe to R2 (it asks for a card; the free tier isn't charged).
+3. From the `worker` folder, log in and create the bucket:
+
+   ```bash
+   cd worker
+   npm install
+   npx wrangler login
+   npx wrangler r2 bucket create rune-media
+   ```
+
+4. Deploy the Worker:
+
+   ```bash
+   npx wrangler deploy
+   ```
+
+   It prints a URL like `https://rune-media.<your-subdomain>.workers.dev`. Put it in `config.js` as `mediaUrl`, then deploy the site and rules (`firebase deploy --only firestore,hosting`).
+
+`worker/wrangler.toml` lists the Firebase project id and which sites may upload (`ALLOWED_ORIGINS`). To test locally, `npx wrangler dev` runs the Worker with a simulated bucket and accepts Firebase emulator sign-ins (settings in `worker/.dev.vars`, which is never deployed).
+
 ## Testing locally without touching real data
 
 The Firebase Emulator Suite runs Authentication and Firestore on your computer, with the real security rules. It needs Java.
@@ -58,11 +85,12 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - Explore: new members, people search by username, channels, and a search through the 100 most recent posts
 - **Notifications** when someone likes or replies to your post or follows you, with an unread count in the sidebar and a dot on the bell; undoing a like, reply or follow removes its notification
 - A page for each post (`#/p/<id>`) that notifications link to
+- **Photo posts** (up to 4 photos) and **Clips** (videos up to 60 seconds, 50 MB). The Clips page lists the 30 newest clips and ends there; videos never autoplay or loop, and only one plays at a time. Deleting a post deletes its files
 - **DMs**: one-to-one conversations that update live, with unread markers. You can start a conversation with someone who follows you; once it exists, both people can reply. A Message button appears on profiles when that's possible
 
 ## Not built yet
 
-Live and Clips have pages that say so plainly. Image and video posts, group DMs, creating new channels, and full search across all posts come in later phases.
+Live has a page that says so plainly. Group DMs, creating new channels, and full search across all posts come in later phases.
 
 The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match.
 
@@ -76,4 +104,5 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - Usernames are claimed in a separate collection so no two people can have the same one.
 - Like and comment counts can only change by one, in the same write as the like or comment itself.
 - Notifications can only be read by the person they're for, and can only be created in the same write as the real like, reply or follow they describe.
+- A post can only point at photos and videos its own author uploaded.
 - Conversations and their messages can only be read by the two people in them. A new conversation needs the other person to follow you, and no one can send a message as someone else.

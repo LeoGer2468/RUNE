@@ -12,5 +12,9 @@ window.RUNE_CONFIG = {
   },
   // true = use the local Firebase Emulator Suite instead of the real project
   // (only takes effect on localhost). See README.
-  useEmulators: false
+  useEmulators: false,
+  // Photos and clips: the URL of the media Worker in worker/ (Cloudflare R2),
+  // e.g. "https://rune-media.<your-subdomain>.workers.dev". Leave "" to turn
+  // photo and video posts off.
+  mediaUrl: ""
 };

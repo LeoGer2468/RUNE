@@ -266,6 +266,36 @@ a.profile-fact:hover { text-decoration: underline; text-underline-offset: 3px; }
 .avatar-edit .text-button { font-size: 12px; color: var(--muted); }
 .avatar-edit .field-hint { margin-top: 8px; }
 
+/* ─── Photos and clips ────────────────────────────────────────────────── */
+.attach-button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; padding: 6px 8px 6px 4px; border-radius: var(--radius); }
+.attach-button:hover { color: var(--accent); }
+.attach-button:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.composer-error { margin: 6px 0 0; font-size: 13px; color: var(--danger); }
+.composer-error:empty { display: none; }
+.composer.busy textarea, .composer.busy .composer-media { opacity: .6; pointer-events: none; }
+.composer-media { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
+.composer-media.has-video { grid-template-columns: minmax(0, 220px); }
+.media-thumb { position: relative; aspect-ratio: 1; background: var(--panel2); border-radius: 6px; overflow: hidden; }
+.composer-media.has-video .media-thumb { aspect-ratio: auto; max-height: 260px; }
+.media-thumb img, .media-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.media-remove { position: absolute; top: 5px; right: 5px; width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: rgba(15, 16, 14, .82); color: var(--text); }
+.media-remove:hover { background: #0f100e; color: var(--accent); }
+.media-remove .icon { width: 15px; height: 15px; }
+
+.post-media { margin-top: 12px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: #10110f; }
+.post-media img, .post-media video { display: block; width: 100%; height: auto; }
+.post-media.photos { display: grid; gap: 2px; }
+.post-media.photos a { display: block; background: var(--panel2); }
+.post-media.n1 img { max-height: 560px; object-fit: contain; background: #10110f; }
+.post-media.n2, .post-media.n4 { grid-template-columns: 1fr 1fr; }
+.post-media.n3 { grid-template-columns: 2fr 1fr; grid-template-rows: 1fr 1fr; }
+.post-media.n3 a:first-child { grid-row: span 2; }
+.post-media.n2 img, .post-media.n3 img, .post-media.n4 img { width: 100%; height: 100%; aspect-ratio: 1; object-fit: cover; }
+.post-media.n3 a:first-child img { aspect-ratio: auto; }
+.post-media.clip video { max-height: 620px; background: #000; }
+.post-media.clip.portrait { max-width: 360px; }
+.media-missing { margin: 10px 0 0; font-size: 13px; color: var(--dim); }
+
 /* ─── Unread badges ───────────────────────────────────────────────────── */
 .nav-item { position: relative; }
 .nav-badge { margin-left: auto; min-width: 19px; height: 19px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); font: 700 11px/19px var(--sans); text-align: center; }

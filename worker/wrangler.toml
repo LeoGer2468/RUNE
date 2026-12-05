@@ -1,0 +1,11 @@
+name = "rune-media"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+[vars]
+PROJECT_ID = "rune-a1cac"
+ALLOWED_ORIGINS = "https://runeonline.web.app,https://runeonline.firebaseapp.com,https://rune-a1cac.web.app,https://rune-a1cac.firebaseapp.com,http://localhost:8000"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "rune-media"

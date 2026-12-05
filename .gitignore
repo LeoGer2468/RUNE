@@ -3,3 +3,7 @@
 # Firebase CLI local state
 .firebase/
 *-debug.log
+# Cloudflare Worker
+worker/node_modules/
+worker/.wrangler/
+worker/.dev.vars
