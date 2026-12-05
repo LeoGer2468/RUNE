@@ -141,6 +141,97 @@ service cloud.firestore {
       }
     }
 
+    // ─── Notifications ─────────────────────────────────────────────────────
+    // Written by the person who acted, in the same write as the like, reply or
+    // follow, with an id tied to that action so it can't be faked or repeated.
+    match /notifications/{nid} {
+      allow read: if signedIn() && resource.data.recipientId == uid();
+      allow update: if signedIn() && resource.data.recipientId == uid()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read == true;
+      // Removed when the action is undone (by the actor) or cleared (by the recipient).
+      allow delete: if signedIn() && (resource.data.recipientId == uid() || resource.data.actorId == uid());
+      allow create: if signedIn()
+        && request.resource.data.actorId == uid()
+        && request.resource.data.recipientId is string
+        && request.resource.data.recipientId != uid()
+        && request.resource.data.read == false
+        && request.resource.data.createdAt == request.time
+        && (likeNotice(request.resource.data) || commentNotice(request.resource.data) || followNotice(request.resource.data));
+
+      function likeNotice(d) {
+        return d.type == 'like'
+          && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'postId', 'read', 'createdAt'])
+          && nid == 'like_' + d.postId + '_' + uid()
+          && existsAfter(doc(/likes/$(d.postId + '_' + uid())))
+          && get(doc(/posts/$(d.postId))).data.authorId == d.recipientId;
+      }
+      function commentNotice(d) {
+        return d.type == 'comment'
+          && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'postId', 'commentId', 'read', 'createdAt'])
+          && nid == 'comment_' + d.commentId
+          && getAfter(doc(/posts/$(d.postId)/comments/$(d.commentId))).data.authorId == uid()
+          && get(doc(/posts/$(d.postId))).data.authorId == d.recipientId;
+      }
+      function followNotice(d) {
+        return d.type == 'follow'
+          && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'read', 'createdAt'])
+          && nid == 'follow_' + uid() + '_' + d.recipientId
+          && existsAfter(doc(/follows/$(uid() + '_' + d.recipientId)));
+      }
+    }
+
+    // ─── Direct messages ───────────────────────────────────────────────────
+    // One conversation per pair of people, id "<smaller uid>_<larger uid>".
+    // You can start one only with someone who follows you; after that both
+    // people can reply. Only the two members can ever read it.
+    match /conversations/{cid} {
+      function members() { return resource.data.members; }
+      function lastMessageOk(d) {
+        return d.lastMessage.keys().hasOnly(['body', 'senderId', 'at'])
+          && d.lastMessage.senderId == uid()
+          && validText(d.lastMessage.body, 2000)
+          && d.lastMessage.at == request.time
+          && d.updatedAt == request.time;
+      }
+
+      // "get" on a conversation that doesn't exist yet is allowed, so the app can check.
+      allow get: if signedIn() && (resource == null || uid() in members());
+      allow list: if signedIn() && uid() in members();
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'updatedAt', 'lastMessage', 'readAt'])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && cid == request.resource.data.members[0] + '_' + request.resource.data.members[1]
+        && uid() in request.resource.data.members
+        && request.resource.data.createdAt == request.time
+        && lastMessageOk(request.resource.data)
+        && request.resource.data.readAt.keys().hasOnly([uid()])
+        // the other person must follow you
+        && exists(doc(/follows/$(otherMember(request.resource.data.members) + '_' + uid())));
+
+      allow update: if signedIn() && uid() in members()
+        && request.resource.data.members == resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'updatedAt', 'readAt'])
+        && request.resource.data.readAt.diff(resource.data.readAt).affectedKeys().hasOnly([uid()])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessage', 'updatedAt'])
+            || lastMessageOk(request.resource.data));
+
+      function otherMember(m) { return m[0] == uid() ? m[1] : m[0]; }
+
+      match /messages/{mid} {
+        allow read: if signedIn() && uid() in get(doc(/conversations/$(cid))).data.members;
+        allow create: if signedIn()
+          && uid() in getAfter(doc(/conversations/$(cid))).data.members
+          && request.resource.data.keys().hasOnly(['senderId', 'body', 'createdAt'])
+          && request.resource.data.senderId == uid()
+          && validText(request.resource.data.body, 2000)
+          && request.resource.data.createdAt == request.time;
+      }
+    }
+
     // ─── Likes ─────────────────────────────────────────────────────────────
     match /likes/{likeId} {
       allow read: if signedIn();

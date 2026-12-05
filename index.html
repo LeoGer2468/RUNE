@@ -52,7 +52,7 @@
         <li><span class="idx">03</span><strong>Channels</strong><em>Communities built around an interest.</em></li>
         <li class="later"><span class="idx">04</span><strong>Live</strong><em>Broadcasts and the people watching them.</em><small>Later</small></li>
         <li class="later"><span class="idx">05</span><strong>Clips</strong><em>Short videos, with an ending.</em><small>Later</small></li>
-        <li class="later"><span class="idx">06</span><strong>DMs</strong><em>Private conversations.</em><small>Later</small></li>
+        <li><span class="idx">06</span><strong>DMs</strong><em>Private conversations with people who follow you.</em></li>
       </ol>
     </aside>
   </div>
@@ -66,10 +66,10 @@
         <button class="nav-item" data-page="live" data-icon="live">Live</button>
         <button class="nav-item" data-page="clips" data-icon="clips">Clips</button>
         <button class="nav-item" data-page="channels" data-icon="channels">Channels</button>
-        <button class="nav-item" data-page="dms" data-icon="dms">DMs</button>
+        <button class="nav-item" data-page="dms" data-icon="dms" data-label="DMs">DMs<span class="nav-badge" data-badge="dms" hidden></span></button>
       </nav>
       <div class="sidebar-bottom">
-        <button class="nav-item" data-page="notifications" data-icon="bell">Notifications</button>
+        <button class="nav-item" data-page="notifications" data-icon="bell" data-label="Notifications">Notifications<span class="nav-badge" data-badge="notifications" hidden></span></button>
         <button class="nav-item" data-page="settings" data-icon="settings">Settings</button>
         <button class="profile-shortcut" data-page="profile"><span class="avatar" id="side-avatar"></span><span><strong id="side-name"></strong><small id="side-handle"></small></span></button>
       </div>
@@ -80,7 +80,7 @@
         <div class="mobile-brand wordmark">RUNE<span>.</span></div>
         <div class="topbar-context" id="topbar-context"></div>
         <div class="topbar-actions">
-          <button class="icon-button" data-page="notifications" data-icon="bell" aria-label="Notifications"></button>
+          <button class="icon-button bell-button" data-page="notifications" data-icon="bell" data-label="Notifications" aria-label="Notifications"><span class="bell-dot" data-badge="notifications" hidden></span></button>
           <button class="avatar-button" id="top-avatar" data-page="profile" aria-label="Your profile"></button>
         </div>
       </header>

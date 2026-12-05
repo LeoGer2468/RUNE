@@ -56,10 +56,13 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - Profile editing in Settings; pictures are cropped and shrunk in the browser and stored with the profile (no Firebase Storage needed)
 - Joining and leaving channels, channel pages with their own composer, real member counts, and channel search
 - Explore: new members, people search by username, channels, and a search through the 100 most recent posts
+- **Notifications** when someone likes or replies to your post or follows you, with an unread count in the sidebar and a dot on the bell; undoing a like, reply or follow removes its notification
+- A page for each post (`#/p/<id>`) that notifications link to
+- **DMs**: one-to-one conversations that update live, with unread markers. You can start a conversation with someone who follows you; once it exists, both people can reply. A Message button appears on profiles when that's possible
 
 ## Not built yet
 
-Live, Clips, DMs and Notifications have pages that say so plainly. Image and video posts, creating new channels, and full search across all posts come in later phases.
+Live and Clips have pages that say so plainly. Image and video posts, group DMs, creating new channels, and full search across all posts come in later phases.
 
 The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match.
 
@@ -72,3 +75,5 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - Profile pictures must be small image data (JPEG/PNG/WebP, under ~150 KB); websites must be http(s) links.
 - Usernames are claimed in a separate collection so no two people can have the same one.
 - Like and comment counts can only change by one, in the same write as the like or comment itself.
+- Notifications can only be read by the person they're for, and can only be created in the same write as the real like, reply or follow they describe.
+- Conversations and their messages can only be read by the two people in them. A new conversation needs the other person to follow you, and no one can send a message as someone else.

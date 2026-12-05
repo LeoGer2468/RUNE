@@ -31,6 +31,9 @@ let channels = [];          // CHANNELS plus live member counts
 let joined = new Set();     // channel ids the user has joined
 let following = new Set();  // user ids the user follows
 const profiles = new Map(); // uid -> profile, a cache for authors and people
+let conversations = [];     // the user's DM conversations, kept live
+let pageUnsubs = [];        // live listeners for the current page
+let globalUnsubs = [];      // live listeners for the whole session (badges)
 let creatingAccount = false;
 let authMode = "signup";
 let feedMode = "for-you";
@@ -51,6 +54,8 @@ const ICONS = {
   reply: '<path d="M4.5 5.5h15v10h-9l-4 3.5v-3.5h-2z"/>',
   trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1-1"/>',
+  user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5a7 7 0 0 1 14 0"/>',
+  send: '<path d="M4.5 12 19.5 5l-4 14-3.5-5.5z"/><path d="m12 13.5 7.5-8.5"/>',
   calendar: '<rect x="4" y="5.5" width="16" height="14" rx="1.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>'
 };
 const icon = (name) =>
@@ -150,6 +155,10 @@ async function boot() {
       // After a real log out, start the next session at Home. (On first load a
       // signed-out visitor keeps their link, e.g. #/u/alice, for after login.)
       if (me) history.replaceState(null, "", location.pathname + location.search);
+      stopListeners(true);
+      conversations = [];
+      setBadge("dms", 0);
+      setBadge("notifications", 0);
       me = null;
       feedMode = "for-you";
       profiles.clear();
@@ -169,6 +178,7 @@ async function enterApp(user) {
     me = { id: user.uid, email: user.email, ...snap.data() };
     profiles.set(me.id, me);
     await Promise.all([loadChannels(), loadFollowing()]);
+    startGlobalListeners();
     showApp();
   } catch (e) {
     fail(e, "Your profile couldn't be loaded.");
@@ -201,6 +211,58 @@ async function loadProfiles(ids) {
     const snap = await getDocs(query(collection(db, "users"), where(documentId(), "in", missing.slice(i, i + 30))));
     snap.forEach((d) => profiles.set(d.id, { id: d.id, ...d.data() }));
   }
+}
+
+/* ─── Live listeners & unread badges ──────────────────────────────────── */
+function stopListeners(includeGlobal = false) {
+  pageUnsubs.forEach((u) => u());
+  pageUnsubs = [];
+  if (includeGlobal) {
+    globalUnsubs.forEach((u) => u());
+    globalUnsubs = [];
+  }
+}
+
+function setBadge(name, n) {
+  $$(`[data-badge="${name}"]`).forEach((el) => {
+    el.textContent = n > 99 ? "99+" : n ? String(n) : "";
+    el.hidden = !n;
+  });
+  const label = { dms: "unread conversations", notifications: "unread notifications" }[name];
+  $$(`[data-page="${name}"][data-label]`).forEach((el) => {
+    el.setAttribute("aria-label", n ? `${el.dataset.label}, ${n} ${label}` : el.dataset.label);
+  });
+}
+
+const conversationId = (a, b) => [a, b].sort().join("_");
+const otherMemberId = (c) => c.members.find((m) => m !== me.id);
+function isUnread(c) {
+  if (!c.lastMessage || c.lastMessage.senderId === me.id) return false;
+  const read = c.readAt?.[me.id];
+  return !read || toDate(read) < toDate(c.updatedAt);
+}
+
+function startGlobalListeners() {
+  stopListeners(true);
+  const { collection, query, where, orderBy, limit, onSnapshot, db } = fb;
+  // Unread notifications count.
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "notifications"), where("recipientId", "==", me.id), where("read", "==", false), limit(100)),
+    (snap) => setBadge("notifications", snap.size),
+    (e) => console.error(e)
+  ));
+  // Conversations (for the DM list and its unread count).
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "conversations"), where("members", "array-contains", me.id), orderBy("updatedAt", "desc"), limit(50)),
+    async (snap) => {
+      conversations = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+      setBadge("dms", conversations.filter(isUnread).length);
+      await loadProfiles(conversations.map(otherMemberId)).catch(console.error);
+      const list = $("#dm-list");
+      if (list) list.innerHTML = conversationListHTML();
+    },
+    (e) => console.error(e)
+  ));
 }
 
 async function profileByUsername(username) {
@@ -363,30 +425,35 @@ const loading = () => `<p class="loading">Loading…</p>`;
 
 async function renderPage() {
   const token = ++renderToken;
+  stopListeners();
   const { section, arg } = currentRoute();
   const ownProfile = section === "u" && arg === me.username;
-  const navKey = section === "c" ? "channels" : section === "u" ? (ownProfile ? "profile" : "") : section;
+  const navKey = section === "c" ? "channels" : section === "u" ? (ownProfile ? "profile" : "") : section === "p" ? "" : section;
   $$(".nav-item[data-page]").forEach((b) => b.classList.toggle("active", b.dataset.page === navKey));
-  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", dms: "DMs", notifications: "Notifications", u: "Profile", settings: "Settings" };
+  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", dms: "DMs", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings" };
   $("#topbar-context").textContent = titles[section] || "";
+  $("#page-content").classList.toggle("wide", section === "dms");
 
   // Show a loading line only if the page takes a moment.
   const slow = setTimeout(() => { if (token === renderToken) $("#page-content").innerHTML = loading(); }, 200);
   const pages = {
     home: renderHome, explore: renderExplore, channels: renderChannels, c: () => renderChannel(arg),
-    u: () => renderProfile(arg), live: renderLive, clips: renderClips, dms: renderDMs,
-    notifications: renderNotifications, settings: renderSettings
+    u: () => renderProfile(arg), p: () => renderPost(arg), live: renderLive, clips: renderClips,
+    dms: () => renderDMs(arg), notifications: renderNotifications, settings: renderSettings
   };
-  let html;
+  // A page returns its HTML, or { html, after } when it needs to run code once shown.
+  let result;
   try {
-    html = await (pages[section] || renderHome)();
+    result = await (pages[section] || renderHome)();
   } catch (e) {
     console.error(e);
-    html = empty("Something went wrong", isNetworkError(e) ? OFFLINE_MSG : "This page couldn't be loaded. Try again.");
+    result = empty("Something went wrong", isNetworkError(e) ? OFFLINE_MSG : "This page couldn't be loaded. Try again.");
   }
   clearTimeout(slow);
   if (token !== renderToken) return; // a newer render started while this one was loading
+  const { html, after } = typeof result === "string" ? { html: result } : result;
   $("#page-content").innerHTML = html;
+  if (after) after(token);
 }
 
 /* ─── Posts ───────────────────────────────────────────────────────────── */
@@ -432,7 +499,7 @@ function postHTML(p) {
   const channel = channels.find((c) => c.id === p.channelId);
   const a = authorOf(p);
   const profileLink = `#/u/${encodeURIComponent(a.username)}`;
-  return `<article class="post${long ? " post-long" : ""}" data-post="${p.id}">
+  return `<article class="post${long ? " post-long" : ""}" data-post="${p.id}" data-author="${escapeHTML(p.authorId)}">
     <a href="${profileLink}" class="avatar-link" tabindex="-1" aria-hidden="true">${avatar(a)}</a>
     <div class="post-main">
       <div class="post-meta">
@@ -652,12 +719,14 @@ async function renderProfile(username) {
   if (!person) return empty("No one here", `There's no one on RUNE called @${escapeHTML(username || "")}.`);
   const { collection, query, where, getDocs, getCountFromServer, db } = fb;
   const follows = collection(db, "follows");
-  const [followers, followingCount, memberships] = await Promise.all([
+  const self = person.id === me.id;
+  const [followers, followingCount, memberships, followsMe] = await Promise.all([
     getCountFromServer(query(follows, where("followingId", "==", person.id))),
     getCountFromServer(query(follows, where("followerId", "==", person.id))),
-    getDocs(query(collection(db, "channelMembers"), where("uid", "==", person.id)))
+    getDocs(query(collection(db, "channelMembers"), where("uid", "==", person.id))),
+    self ? null : fb.getDoc(fb.doc(db, "follows", `${person.id}_${me.id}`))
   ]);
-  const self = person.id === me.id;
+  const canMessage = !self && (followsMe?.exists() || conversations.some((c) => c.members.includes(person.id)));
   const joinedHere = memberships.docs.map((d) => channels.find((c) => c.id === d.data().channelId)).filter(Boolean);
   const since = person.createdAt ? toDate(person.createdAt).toLocaleDateString(undefined, { month: "long", year: "numeric" }) : "";
 
@@ -684,7 +753,10 @@ async function renderProfile(username) {
       </div>
       <p class="profile-counts"><strong id="follower-count" data-count="${followers.data().count}">${followers.data().count}</strong> ${followers.data().count === 1 ? "follower" : "followers"} <span class="sep">·</span> <strong>${followingCount.data().count}</strong> following</p>
     </div>
-    <div class="profile-actions">${self ? `<a class="outline-button" href="#/settings">Edit profile</a>` : followButton(person)}</div>
+    <div class="profile-actions">${self
+      ? `<a class="outline-button" href="#/settings">Edit profile</a>`
+      : `${canMessage ? `<a class="outline-button" href="#/dms/${encodeURIComponent(person.username)}">Message</a>` : ""}${followButton(person)}`}
+      ${followsMe?.exists() ? `<p class="follows-you">Follows you</p>` : ""}</div>
   </header>
   <div class="feed-tabs profile-tabs" role="tablist">
     <button class="feed-tab ${profileTab === "posts" ? "active" : ""}" data-profile-tab="posts" role="tab" aria-selected="${profileTab === "posts"}">Posts</button>
@@ -796,8 +868,232 @@ async function saveProfile(form) {
 const notYet = (title, desc) => `${pageHead(title, "")}<div class="not-yet"><p class="eyebrow">NOT BUILT YET</p><p>${desc}</p></div>`;
 const renderLive = async () => notYet("Live", "Livestreams and live chat will live here. This needs streaming infrastructure and is planned for a later phase.");
 const renderClips = async () => notYet("Clips", "Short videos, watched in sessions that end — no endless autoplay. Planned for a later phase.");
-const renderDMs = async () => notYet("DMs", "Private one-to-one conversations with people you follow. Planned for the next phase.");
-const renderNotifications = async () => notYet("Notifications", "Replies, likes, and new followers will show up here once notifications are built.");
+
+/* ─── Single post ─────────────────────────────────────────────────────── */
+async function renderPost(postId) {
+  const back = `<button class="back-link" data-history-back>← Back</button>`;
+  if (!postId) return empty("Post not found", "");
+  const snap = await fb.getDoc(fb.doc(fb.db, "posts", postId));
+  if (!snap.exists()) return `${back}${empty("This post was deleted", "Its author removed it.")}`;
+  const [post] = await decoratePosts([{ id: snap.id, ...snap.data(), created: toDate(snap.data().createdAt) }]);
+  return {
+    html: `${back}<div class="post-list single-post">${postHTML(post)}</div>`,
+    after: () => $(`[data-comment-toggle="${post.id}"]`)?.click()
+  };
+}
+
+/* ─── Notifications ───────────────────────────────────────────────────── */
+async function renderNotifications() {
+  const { collection, query, where, orderBy, limit, getDocs, getDoc, doc, documentId, writeBatch, db } = fb;
+  const snap = await getDocs(query(collection(db, "notifications"), where("recipientId", "==", me.id), orderBy("createdAt", "desc"), limit(50)));
+  const notes = snap.docs.map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
+
+  // Fetch the people, posts and replies the notifications point to.
+  await loadProfiles(notes.map((n) => n.actorId));
+  const postIds = [...new Set(notes.filter((n) => n.postId).map((n) => n.postId))];
+  const posts = new Map();
+  for (let i = 0; i < postIds.length; i += 30) {
+    const ps = await getDocs(query(collection(db, "posts"), where(documentId(), "in", postIds.slice(i, i + 30))));
+    ps.forEach((p) => posts.set(p.id, p.data()));
+  }
+  const replies = new Map();
+  await Promise.all(notes.filter((n) => n.type === "comment" && posts.has(n.postId)).map(async (n) => {
+    const c = await getDoc(doc(db, "posts", n.postId, "comments", n.commentId));
+    if (c.exists()) replies.set(n.commentId, c.data().body);
+  }));
+
+  const snippet = (text) => escapeHTML(text.length > 120 ? text.slice(0, 120) + "…" : text);
+  const items = notes.map((n) => {
+    const actor = profiles.get(n.actorId) || { displayName: "Someone", username: "" };
+    const who = `<strong>${escapeHTML(actor.displayName)}</strong>`;
+    const post = posts.get(n.postId);
+    let text, link, detail = "";
+    if (n.type === "follow") {
+      text = `${who} followed you`;
+      link = `#/u/${encodeURIComponent(actor.username)}`;
+    } else {
+      text = n.type === "like" ? `${who} liked your post` : `${who} replied to your post`;
+      link = `#/p/${encodeURIComponent(n.postId)}`;
+      if (n.type === "comment" && replies.has(n.commentId)) detail = `<p class="note-quote">${snippet(replies.get(n.commentId))}</p>`;
+      detail += post ? `<p class="note-snippet">${snippet(post.body)}</p>` : `<p class="note-snippet muted">This post was deleted.</p>`;
+    }
+    return `<li class="note${n.read ? "" : " unread"}">
+      <a class="note-link" href="${link}">
+        ${avatar(actor)}
+        <div class="note-body">
+          <p class="note-text">${text} <time datetime="${n.created.toISOString()}">${timeAgo(n.created)}</time></p>
+          ${detail}
+        </div>
+      </a>
+      ${n.type === "follow" && actor.id ? `<div class="note-action">${followButton(actor)}</div>` : ""}
+    </li>`;
+  }).join("");
+
+  return {
+    html: `${pageHead("Notifications", "Likes, replies, and new followers.")}
+      ${notes.length ? `<ul class="note-list">${items}</ul>` : empty("Nothing yet", "When people like or reply to your posts, or follow you, it shows up here.")}`,
+    // Opening the page marks everything shown as read.
+    after: async () => {
+      const unread = notes.filter((n) => !n.read);
+      if (!unread.length) return;
+      const batch = writeBatch(db);
+      unread.forEach((n) => batch.update(doc(db, "notifications", n.id), { read: true }));
+      await batch.commit().catch(console.error);
+    }
+  };
+}
+
+/* ─── DMs ─────────────────────────────────────────────────────────────── */
+function conversationListHTML() {
+  if (!conversations.length) return `<p class="dm-list-empty">No conversations yet.</p>`;
+  const { arg } = currentRoute();
+  return conversations.map((c) => {
+    const other = profiles.get(otherMemberId(c));
+    if (!other) return "";
+    const last = c.lastMessage;
+    const preview = last ? (last.senderId === me.id ? "You: " : "") + last.body : "";
+    const unread = isUnread(c);
+    return `<a class="dm-item${arg === other.username ? " active" : ""}${unread ? " unread" : ""}" href="#/dms/${encodeURIComponent(other.username)}">
+      ${avatar(other)}
+      <span class="dm-item-text">
+        <span class="dm-item-top"><strong>${escapeHTML(other.displayName)}</strong>${c.updatedAt ? `<time>${timeAgo(toDate(c.updatedAt))}</time>` : ""}</span>
+        <span class="dm-item-preview">${escapeHTML(preview.length > 70 ? preview.slice(0, 70) + "…" : preview)}</span>
+      </span>
+      ${unread ? `<span class="dm-dot" aria-label="Unread"></span>` : ""}
+    </a>`;
+  }).join("");
+}
+
+async function renderDMs(username) {
+  const listPane = `<aside class="dm-sidebar">
+    <h1 class="dm-title">Messages</h1>
+    <nav class="dm-list" id="dm-list" aria-label="Conversations">${conversationListHTML()}</nav>
+  </aside>`;
+
+  if (!username) {
+    // No conversation open: offer people who follow you.
+    const { collection, query, where, limit, getDocs, db } = fb;
+    const snap = await getDocs(query(collection(db, "follows"), where("followingId", "==", me.id), limit(50)));
+    const ids = snap.docs.map((d) => d.data().followerId);
+    await loadProfiles(ids);
+    const people = ids.map((id) => profiles.get(id)).filter(Boolean);
+    return `<div class="dm-layout">${listPane}
+      <section class="dm-pane dm-start">
+        <h2>Start a conversation</h2>
+        <p class="muted">You can message people who follow you. Once a conversation starts, you can both reply.</p>
+        ${people.length
+          ? `<ul class="dm-people">${people.map((p) => `<li><a href="#/dms/${encodeURIComponent(p.username)}">${avatar(p, "sm")}<strong>${escapeHTML(p.displayName)}</strong><span>@${escapeHTML(p.username)}</span></a></li>`).join("")}</ul>`
+          : `<p class="dm-none">No one follows you yet. When someone does, you can message them here.</p>`}
+      </section></div>`;
+  }
+
+  const other = await profileByUsername(username);
+  if (!other || other.id === me.id) {
+    return `<div class="dm-layout">${listPane}<section class="dm-pane">${empty("No one here", `There's no one on RUNE called @${escapeHTML(username)}.`)}</section></div>`;
+  }
+  const { doc, getDoc, db } = fb;
+  const cid = conversationId(me.id, other.id);
+  const [conv, followsMe] = await Promise.all([
+    getDoc(doc(db, "conversations", cid)),
+    getDoc(doc(db, "follows", `${other.id}_${me.id}`))
+  ]);
+  const canWrite = conv.exists() || followsMe.exists();
+  const profileLink = `#/u/${encodeURIComponent(other.username)}`;
+
+  const html = `<div class="dm-layout thread-open">${listPane}
+    <section class="dm-pane dm-thread" aria-label="Conversation with ${escapeHTML(other.displayName)}">
+      <header class="dm-thread-head">
+        <a class="dm-back" href="#/dms" aria-label="All conversations">←</a>
+        <a href="${profileLink}" class="dm-thread-who">${avatar(other)}<span><strong>${escapeHTML(other.displayName)}</strong><small>@${escapeHTML(other.username)}</small></span></a>
+      </header>
+      <div class="dm-messages" id="dm-messages" aria-live="polite">${conv.exists() ? loading() : `<p class="dm-hello">${canWrite ? `This is the start of your conversation with ${escapeHTML(other.displayName)}.` : ""}</p>`}</div>
+      ${canWrite
+        ? `<form class="dm-composer" id="dm-composer" data-to="${other.id}">
+            <textarea id="dm-text" rows="1" maxlength="2000" placeholder="Write a message…" aria-label="Write a message"></textarea>
+            <button class="primary" type="submit" aria-label="Send">${icon("send")}</button>
+          </form>`
+        : `<p class="dm-locked">You can message @${escapeHTML(other.username)} once they follow you.</p>`}
+    </section></div>`;
+
+  return {
+    html,
+    after: (token) => {
+      if (conv.exists()) watchThread(cid, other, token);
+      $("#dm-text")?.focus();
+    }
+  };
+}
+
+function watchThread(cid, other, token) {
+  const { collection, query, orderBy, limitToLast, onSnapshot, doc, updateDoc, serverTimestamp, db } = fb;
+  pageUnsubs.push(onSnapshot(
+    query(collection(db, "conversations", cid, "messages"), orderBy("createdAt"), limitToLast(200)),
+    (snap) => {
+      if (token !== renderToken) return;
+      const box = $("#dm-messages");
+      if (!box) return;
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      const msgs = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+      let prev = null;
+      box.innerHTML = msgs.map((m) => {
+        const when = toDate(m.createdAt);
+        const mine = m.senderId === me.id;
+        const grouped = prev && prev.senderId === m.senderId && when - toDate(prev.createdAt) < 5 * 60 * 1000;
+        const day = !prev || toDate(prev.createdAt).toDateString() !== when.toDateString();
+        prev = m;
+        return `${day ? `<p class="dm-day">${when.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</p>` : ""}
+          <div class="dm-msg${mine ? " mine" : ""}${grouped && !day ? " grouped" : ""}">
+            <p>${escapeHTML(m.body)}</p>
+            <time datetime="${when.toISOString()}" title="${when.toLocaleString()}">${when.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</time>
+          </div>`;
+      }).join("") || `<p class="dm-hello">This is the start of your conversation with ${escapeHTML(other.displayName)}.</p>`;
+      if (atBottom || msgs.at(-1)?.senderId === me.id || !box.dataset.scrolled) {
+        box.scrollTop = box.scrollHeight;
+        box.dataset.scrolled = "1";
+      }
+      // Mark as read when there's something new from them.
+      const c = conversations.find((x) => x.id === cid);
+      if (!c || isUnread(c)) updateDoc(doc(db, "conversations", cid), { [`readAt.${me.id}`]: serverTimestamp() }).catch(() => {});
+    },
+    (e) => {
+      console.error(e);
+      const box = $("#dm-messages");
+      if (box) box.innerHTML = `<p class="dm-hello">Messages couldn't be loaded.</p>`;
+    }
+  ));
+}
+
+async function sendMessage(form) {
+  const text = $("#dm-text");
+  const body = text.value.trim();
+  if (!body) return text.focus();
+  const { doc, collection, getDoc, writeBatch, serverTimestamp, db } = fb;
+  const otherId = form.dataset.to;
+  const cid = conversationId(me.id, otherId);
+  const convRef = doc(db, "conversations", cid);
+  const btn = form.querySelector("[type=submit]");
+  btn.disabled = true;
+  try {
+    const existed = (await getDoc(convRef)).exists();
+    const lastMessage = { body, senderId: me.id, at: serverTimestamp() };
+    const batch = writeBatch(db);
+    batch.set(doc(collection(convRef, "messages")), { senderId: me.id, body, createdAt: serverTimestamp() });
+    if (existed) batch.update(convRef, { lastMessage, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
+    else batch.set(convRef, { members: [me.id, otherId].sort(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastMessage, readAt: { [me.id]: serverTimestamp() } });
+    await batch.commit();
+    text.value = "";
+    text.style.height = "auto";
+    if (!existed) {
+      const other = profiles.get(otherId);
+      watchThread(cid, other, renderToken);
+    }
+  } catch (e) {
+    fail(e, "Your message couldn't be sent.");
+  } finally {
+    btn.disabled = false;
+    text.focus();
+  }
+}
 
 /* ─── Events (delegated once on the page container) ───────────────────── */
 const page = $("#page-content");
@@ -806,7 +1102,8 @@ page.addEventListener("click", (e) => {
   const t = e.target.closest("button");
   if (!t || t.disabled) return;
   const d = t.dataset;
-  if (d.feed) { feedMode = d.feed; renderPage(); }
+  if ("historyBack" in d) history.length > 1 ? history.back() : go("/");
+  else if (d.feed) { feedMode = d.feed; renderPage(); }
   else if (d.profileTab) { profileTab = d.profileTab; renderPage(); }
   else if (d.like) toggleLike(t);
   else if (d.join) toggleJoin(t);
@@ -851,6 +1148,11 @@ page.addEventListener("keydown", (e) => {
     e.preventDefault();
     $("#composer").requestSubmit();
   }
+  // In messages, Enter sends and Shift + Enter adds a new line.
+  if (e.target.id === "dm-text" && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("#dm-composer").requestSubmit();
+  }
 });
 
 page.addEventListener("submit", async (e) => {
@@ -860,6 +1162,7 @@ page.addEventListener("submit", async (e) => {
   const { doc, collection, addDoc, writeBatch, serverTimestamp, increment, db } = fb;
 
   if (f.id === "profile-form") return saveProfile(f);
+  if (f.id === "dm-composer") return sendMessage(f);
 
   if (f.id === "composer") {
     const text = $("#post-text");
@@ -886,9 +1189,15 @@ page.addEventListener("submit", async (e) => {
     btn.disabled = true;
     try {
       const ref = doc(collection(db, "posts", postId, "comments"));
+      const postAuthor = f.closest(".post")?.dataset.author;
       const batch = writeBatch(db);
       batch.set(ref, { authorId: me.id, authorUsername: me.username, authorName: me.displayName, body, createdAt: serverTimestamp() });
       batch.update(doc(db, "posts", postId), { commentCount: increment(1), lastCommentId: ref.id });
+      if (postAuthor && postAuthor !== me.id) {
+        batch.set(doc(db, "notifications", `comment_${ref.id}`), {
+          type: "comment", actorId: me.id, recipientId: postAuthor, postId, commentId: ref.id, read: false, createdAt: serverTimestamp()
+        });
+      }
       await batch.commit();
       input.value = "";
       bumpCommentCount(postId, 1);
@@ -910,6 +1219,9 @@ page.addEventListener("input", (e) => {
     const left = 5000 - t.value.length;
     $("#char-count").textContent = left < 500 ? `${left} characters left` : "Ctrl + Enter to publish";
     $("#char-count").classList.toggle("warn", left < 500);
+  } else if (t.id === "dm-text") {
+    t.style.height = "auto";
+    t.style.height = Math.min(t.scrollHeight, 200) + "px";
   } else if (t.id === "edit-bio") {
     $("#bio-count").textContent = `${t.value.length}/280`;
   } else if (t.id === "channel-search") {
@@ -937,14 +1249,26 @@ async function toggleLike(btn) {
   const postId = btn.dataset.like;
   const wasLiked = btn.classList.contains("liked");
   const likeRef = doc(db, "likes", `${postId}_${me.id}`);
+  const postAuthor = btn.closest(".post")?.dataset.author;
+  const notifyRef = postAuthor && postAuthor !== me.id ? doc(db, "notifications", `like_${postId}_${me.id}`) : null;
   btn.disabled = true;
   try {
     // The like and the counter change are one write; the rules check they match.
-    const batch = writeBatch(db);
-    if (wasLiked) batch.delete(likeRef);
-    else batch.set(likeRef, { postId, uid: me.id, createdAt: serverTimestamp() });
-    batch.update(doc(db, "posts", postId), { likeCount: increment(wasLiked ? -1 : 1) });
-    await batch.commit();
+    const write = async (withNotice) => {
+      const batch = writeBatch(db);
+      if (wasLiked) batch.delete(likeRef);
+      else batch.set(likeRef, { postId, uid: me.id, createdAt: serverTimestamp() });
+      batch.update(doc(db, "posts", postId), { likeCount: increment(wasLiked ? -1 : 1) });
+      if (withNotice) batch.set(notifyRef, { type: "like", actorId: me.id, recipientId: postAuthor, postId, read: false, createdAt: serverTimestamp() });
+      await batch.commit();
+    };
+    if (wasLiked) {
+      await write(false);
+      if (notifyRef) fb.deleteDoc(notifyRef).catch(() => {}); // it may already be gone
+    } else {
+      // If an old notice for this like still exists, like without a new one.
+      await write(!!notifyRef).catch((e) => (notifyRef && e.code === "permission-denied" ? write(false) : Promise.reject(e)));
+    }
     const label = btn.querySelector("span");
     label.textContent = plural(parseInt(label.textContent, 10) + (wasLiked ? -1 : 1), "like");
     btn.classList.toggle("liked", !wasLiked);
@@ -983,6 +1307,8 @@ async function deleteComment(btn) {
     batch.delete(doc(db, "posts", postId, "comments", commentId));
     batch.update(doc(db, "posts", postId), { commentCount: increment(-1), lastRemovedCommentId: commentId });
     await batch.commit();
+    const postAuthor = btn.closest(".post")?.dataset.author;
+    if (postAuthor && postAuthor !== me.id) fb.deleteDoc(doc(db, "notifications", `comment_${commentId}`)).catch(() => {});
     btn.closest(".comment").remove();
     bumpCommentCount(postId, -1);
     const list = $(`#comments-${postId} .comment-list`);
@@ -1046,14 +1372,25 @@ async function toggleJoin(btn) {
 }
 
 async function toggleFollow(btn) {
-  const { doc, setDoc, deleteDoc, serverTimestamp, db } = fb;
+  const { doc, writeBatch, deleteDoc, serverTimestamp, db } = fb;
   const uid = btn.dataset.follow;
   const was = following.has(uid);
   const ref = doc(db, "follows", `${me.id}_${uid}`);
+  const notifyRef = doc(db, "notifications", `follow_${me.id}_${uid}`);
   btn.disabled = true;
   try {
-    if (was) await deleteDoc(ref);
-    else await setDoc(ref, { followerId: me.id, followingId: uid, createdAt: serverTimestamp() });
+    if (was) {
+      await deleteDoc(ref);
+      deleteDoc(notifyRef).catch(() => {}); // it may already be gone
+    } else {
+      const write = async (withNotice) => {
+        const batch = writeBatch(db);
+        batch.set(ref, { followerId: me.id, followingId: uid, createdAt: serverTimestamp() });
+        if (withNotice) batch.set(notifyRef, { type: "follow", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
+        await batch.commit();
+      };
+      await write(true).catch((e) => (e.code === "permission-denied" ? write(false) : Promise.reject(e)));
+    }
     if (was) following.delete(uid); else following.add(uid);
     $$(`[data-follow="${uid}"]`).forEach((b) => {
       b.textContent = was ? "Follow" : "Following";
