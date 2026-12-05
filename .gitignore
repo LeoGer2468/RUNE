@@ -1,0 +1,5 @@
+# Local test login created during development — never commit
+.claude/test-account.json
+# Firebase CLI local state
+.firebase/
+*-debug.log

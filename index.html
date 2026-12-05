@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#171816">
+  <title>RUNE — Find your corner</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="boot" class="boot">RUNE<span>.</span></div>
+
+  <div id="auth-screen" class="auth-screen hidden">
+    <section class="auth-panel">
+      <a class="wordmark" href="#">RUNE<span>.</span></a>
+      <p class="eyebrow">A PLACE TO EXPLORE</p>
+      <h1>Find your<br><em>corner</em> of the internet.</h1>
+      <p class="muted auth-copy">A place for ideas, communities, conversations, and things worth finding.</p>
+
+      <div id="setup-notice" class="setup-notice hidden" role="alert">
+        <strong>RUNE isn't connected to a database yet.</strong>
+        <p>Add your Firebase web app config to <code>config.js</code>, then reload. Setup steps are in the README.</p>
+      </div>
+
+      <form id="auth-form" novalidate>
+        <div id="signup-fields">
+          <label for="auth-name">Display name</label>
+          <input id="auth-name" autocomplete="name" placeholder="How your name appears" maxlength="40">
+          <label for="auth-username">Username</label>
+          <div class="handle-input"><span>@</span><input id="auth-username" autocomplete="username" placeholder="yourname" maxlength="20" spellcheck="false"></div>
+          <p class="field-hint">3–20 characters: lowercase letters, numbers, underscores.</p>
+        </div>
+        <label for="auth-email">Email</label>
+        <input id="auth-email" type="email" autocomplete="email" placeholder="you@example.com" required>
+        <label for="auth-password">Password</label>
+        <input id="auth-password" type="password" autocomplete="new-password" placeholder="At least 8 characters" required minlength="8">
+        <p id="auth-error" class="error" role="alert"></p>
+        <p id="auth-info" class="info" role="status"></p>
+        <button class="primary full" type="submit" id="auth-submit">Create account</button>
+      </form>
+      <p class="auth-switch"><span id="auth-switch-text">Already have an account?</span> <button id="auth-switch" class="text-button" type="button">Log in</button></p>
+    </section>
+
+    <aside class="auth-index" aria-label="What's on RUNE">
+      <p class="eyebrow">WHAT'S INSIDE</p>
+      <ol>
+        <li><span class="idx">01</span><strong>Home</strong><em>Posts from the people and channels you care about.</em></li>
+        <li><span class="idx">02</span><strong>Explore</strong><em>Things you wouldn't have gone looking for.</em></li>
+        <li><span class="idx">03</span><strong>Channels</strong><em>Communities built around an interest.</em></li>
+        <li class="later"><span class="idx">04</span><strong>Live</strong><em>Broadcasts and the people watching them.</em><small>Later</small></li>
+        <li class="later"><span class="idx">05</span><strong>Clips</strong><em>Short videos, with an ending.</em><small>Later</small></li>
+        <li class="later"><span class="idx">06</span><strong>DMs</strong><em>Private conversations.</em><small>Later</small></li>
+      </ol>
+    </aside>
+  </div>
+
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <a class="wordmark" href="#" data-page="home">RUNE<span>.</span></a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <button class="nav-item active" data-page="home" data-icon="home">Home</button>
+        <button class="nav-item" data-page="explore" data-icon="explore">Explore</button>
+        <button class="nav-item" data-page="live" data-icon="live">Live</button>
+        <button class="nav-item" data-page="clips" data-icon="clips">Clips</button>
+        <button class="nav-item" data-page="channels" data-icon="channels">Channels</button>
+        <button class="nav-item" data-page="dms" data-icon="dms">DMs</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <button class="nav-item" data-page="notifications" data-icon="bell">Notifications</button>
+        <button class="nav-item" data-page="settings" data-icon="settings">Settings</button>
+        <button class="profile-shortcut" data-page="profile"><span class="avatar" id="side-avatar"></span><span><strong id="side-name"></strong><small id="side-handle"></small></span></button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="mobile-brand wordmark">RUNE<span>.</span></div>
+        <div class="topbar-context" id="topbar-context"></div>
+        <div class="topbar-actions">
+          <button class="icon-button" data-page="notifications" data-icon="bell" aria-label="Notifications"></button>
+          <button class="avatar small-avatar" id="top-avatar" data-page="profile" aria-label="Your profile"></button>
+        </div>
+      </header>
+      <div id="page-content" class="page-content"></div>
+    </main>
+    <div id="toast" class="toast" role="status"></div>
+  </div>
+
+  <script src="config.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

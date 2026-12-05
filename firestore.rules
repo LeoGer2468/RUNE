@@ -1,0 +1,125 @@
+rules_version = '2';
+
+// RUNE Firestore security rules.
+// Everything is denied unless a rule below allows it. Users can only create
+// or change data that belongs to them, and like/comment counters can only
+// move by exactly one, in the same write as the like or comment itself.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function doc(path) { return /databases/$(database)/documents/$(path); }
+
+    // Must match CHANNELS in app.js.
+    function channelIds() {
+      return ['general', 'photography', 'technology', 'programming', 'gaming', 'art', 'music', 'movies'];
+    }
+    function validUsername(name) { return name is string && name.matches('^[a-z0-9_]{3,20}$'); }
+    function validText(text, max) { return text is string && text.trim().size() >= 1 && text.size() <= max; }
+
+    // ─── Profiles ──────────────────────────────────────────────────────────
+    match /users/{userId} {
+      allow get: if signedIn();
+      allow create: if signedIn() && userId == uid()
+        && request.resource.data.keys().hasOnly(['username', 'displayName', 'bio', 'createdAt'])
+        && validUsername(request.resource.data.username)
+        && validText(request.resource.data.displayName, 40)
+        && request.resource.data.bio == ''
+        && request.resource.data.createdAt == request.time
+        // The username must be claimed in the same write.
+        && getAfter(doc(/usernames/$(request.resource.data.username))).data.uid == uid();
+      allow update: if signedIn() && userId == uid()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio'])
+        && validText(request.resource.data.displayName, 40)
+        && request.resource.data.bio is string && request.resource.data.bio.size() <= 280;
+    }
+
+    // One document per username, so two people can never claim the same one.
+    match /usernames/{name} {
+      allow get: if true; // lets the sign-up form check availability
+      allow create: if signedIn() && validUsername(name)
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == uid()
+        && getAfter(doc(/users/$(uid()))).data.username == name;
+    }
+
+    // ─── Channel membership ────────────────────────────────────────────────
+    match /channelMembers/{memberId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['channelId', 'uid', 'joinedAt'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.channelId in channelIds()
+        && memberId == request.resource.data.channelId + '_' + uid()
+        && request.resource.data.joinedAt == request.time;
+      allow delete: if signedIn() && resource.data.uid == uid();
+    }
+
+    // ─── Posts ─────────────────────────────────────────────────────────────
+    match /posts/{postId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'channelId', 'body', 'createdAt', 'likeCount', 'commentCount'])
+        && request.resource.data.authorId == uid()
+        && request.resource.data.authorUsername == get(doc(/users/$(uid()))).data.username
+        && request.resource.data.authorName == get(doc(/users/$(uid()))).data.displayName
+        && request.resource.data.channelId in channelIds()
+        && validText(request.resource.data.body, 5000)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.likeCount == 0
+        && request.resource.data.commentCount == 0;
+
+      // Counter updates, only alongside the matching like or comment write.
+      allow update: if signedIn() && (likeChange() || commentAdded());
+
+      function likeChange() {
+        let likePath = doc(/likes/$(postId + '_' + uid()));
+        let before = resource.data.likeCount;
+        let after = request.resource.data.likeCount;
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likeCount'])
+          && ((after == before + 1 && !exists(likePath) && existsAfter(likePath))
+           || (after == before - 1 && exists(likePath) && !existsAfter(likePath)));
+      }
+
+      function commentAdded() {
+        let commentId = request.resource.data.lastCommentId;
+        let commentPath = doc(/posts/$(postId)/comments/$(commentId));
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount', 'lastCommentId'])
+          && request.resource.data.commentCount == resource.data.commentCount + 1
+          && commentId is string
+          && !exists(commentPath) && existsAfter(commentPath);
+      }
+
+      match /comments/{commentId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'body', 'createdAt'])
+          && request.resource.data.authorId == uid()
+          && request.resource.data.authorUsername == get(doc(/users/$(uid()))).data.username
+          && request.resource.data.authorName == get(doc(/users/$(uid()))).data.displayName
+          && validText(request.resource.data.body, 1000)
+          && request.resource.data.createdAt == request.time
+          && getAfter(doc(/posts/$(postId))).data.lastCommentId == commentId
+          && getAfter(doc(/posts/$(postId))).data.commentCount == get(doc(/posts/$(postId))).data.commentCount + 1;
+      }
+    }
+
+    // ─── Likes ─────────────────────────────────────────────────────────────
+    match /likes/{likeId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['postId', 'uid', 'createdAt'])
+        && request.resource.data.uid == uid()
+        && likeId == request.resource.data.postId + '_' + uid()
+        && request.resource.data.createdAt == request.time
+        && getAfter(doc(/posts/$(request.resource.data.postId))).data.likeCount
+           == get(doc(/posts/$(request.resource.data.postId))).data.likeCount + 1;
+      allow delete: if signedIn() && resource.data.uid == uid()
+        && getAfter(doc(/posts/$(resource.data.postId))).data.likeCount
+           == get(doc(/posts/$(resource.data.postId))).data.likeCount - 1;
+    }
+  }
+}
