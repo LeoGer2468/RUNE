@@ -2,6 +2,14 @@
 
 A social platform for exploring the internet again. Plain HTML, CSS and JavaScript, with [Firebase](https://firebase.google.com) (Authentication + Cloud Firestore) for accounts and data. No build step.
 
+Live at **https://runeonline.web.app** (Firebase Hosting). To publish changes:
+
+```bash
+firebase deploy --only hosting
+```
+
+Only the site files (`index.html`, `app.js`, `styles.css`, `config.js`) are published; `firebase.json` lists what's excluded.
+
 ## Setup
 
 1. **Create a Firebase project** at https://console.firebase.google.com (the free Spark plan is fine; Google Analytics is not needed).
