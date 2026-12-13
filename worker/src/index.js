@@ -1,209 +1,227 @@
-// RUNE media Worker (Cloudflare Workers + R2).
+// RUNE media Worker: the only way photos and videos get into or out of Cloudinary.
 //
-//   PUT    /upload          store a photo or video for the signed-in user
-//   GET    /media/<key>     serve a stored file (supports Range for video)
-//   DELETE /media/<key>     delete one of your own files
+//   PUT    /upload               store a photo or video for the signed-in person
+//   DELETE /media/<kind>/<id>    delete one of your own files, if no post uses it
+//   POST   /cleanup              delete your own abandoned uploads
+//   GET    /status               are uploads open? (plus credit usage, for admins)
 //
-// Uploads and deletes need a Firebase ID token ("Authorization: Bearer …"),
-// verified here against Google's public keys, so only RUNE accounts can write
-// and each person can only touch files under media/<their uid>/.
+// Every route needs a Firebase ID token ("Authorization: Bearer …"). Files are
+// stored as rune/<uid>/<random>, and people can only touch their own folder.
+// Viewers load files straight from Cloudinary's CDN, not through here.
 
-const JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+import { json, httpError } from "./http.js";
+import { requireUser, idsInUse } from "./firebase.js";
+import { POSTER, MP4, isConfigured, upload, destroy, makeMp4, listFiles } from "./cloudinary.js";
+import { usageStatus } from "./usage.js";
 
-// What can be uploaded. Photos are re-encoded to JPEG in the browser before upload.
+const MB = 1024 * 1024;
+const ascii = (b, at, text) => [...text].every((ch, i) => b[at + i] === ch.charCodeAt(0));
+const isFtyp = (b) => ascii(b, 4, "ftyp");
+
+// What can be uploaded. formats: what Cloudinary may find inside the file.
 const TYPES = {
-  "image/jpeg": { ext: "jpg", max: 8 * 1024 * 1024, magic: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  "video/mp4": { ext: "mp4", max: 50 * 1024 * 1024, magic: isFtyp },
-  "video/quicktime": { ext: "mov", max: 50 * 1024 * 1024, magic: isFtyp },
-  "video/webm": { ext: "webm", max: 50 * 1024 * 1024, magic: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
+  "image/jpeg": { kind: "image", formats: "jpg", max: 8 * MB, magic: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  "image/png": { kind: "image", formats: "png", max: 8 * MB, magic: (b) => b[0] === 0x89 && ascii(b, 1, "PNG") },
+  "image/webp": { kind: "image", formats: "webp", max: 8 * MB, magic: (b) => ascii(b, 0, "RIFF") && ascii(b, 8, "WEBP") },
+  "video/mp4": { kind: "video", formats: "mp4,mov", max: 50 * MB, magic: isFtyp },
+  "video/quicktime": { kind: "video", formats: "mov,mp4", max: 50 * MB, magic: isFtyp },
+  "video/webm": { kind: "video", formats: "webm", max: 50 * MB, magic: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
 };
-const CONTENT_TYPE_BY_EXT = Object.fromEntries(Object.entries(TYPES).map(([t, v]) => [v.ext, t]));
-const USER_QUOTA = 300 * 1024 * 1024; // total storage per person
-const KEY_RE = /^media\/([A-Za-z0-9]{1,128})\/([a-f0-9]{32})\.(jpg|mp4|mov|webm)$/;
-
-function isFtyp(b) {
-  return b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70; // "ftyp"
-}
+const MAX_SECONDS = 60.5; // must match CLIP_MAX_SECONDS in app.js
+const MAX_EDGE = 10000;   // must match mediaItem() in firestore.rules
+const ID_RE = /^rune\/([A-Za-z0-9]{1,128})\/[a-f0-9]{32}$/;
+const ABANDONED_MS = 24 * 60 * 60 * 1000; // an upload is published seconds later, so a day is generous
+const CLEANUP_CHECK = 300;  // files looked at per cleanup
+const CLEANUP_DELETE = 20;  // files deleted per cleanup (the free plan allows 50 outgoing requests)
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    let res;
     try {
-      const url = new URL(request.url);
-      let res;
-      if (url.pathname === "/upload" && request.method === "PUT") res = await upload(request, env);
-      else if (url.pathname.startsWith("/media/") && (request.method === "GET" || request.method === "HEAD")) res = await serve(request, env, url);
-      else if (url.pathname.startsWith("/media/") && request.method === "DELETE") res = await remove(request, env, url);
-      else res = json({ error: "Not found" }, 404);
-      for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
-      return res;
+      res = await route(request, env, ctx);
     } catch (e) {
-      const status = e.status || 500;
-      if (status === 500) console.error(e);
-      return json({ error: status === 500 ? "Server error" : e.message }, status, cors);
+      if (!e.status) console.error(e);
+      res = json({ error: e.status ? e.message : "Something went wrong on the media server.", retry: e.status ? e.retry : true }, e.status || 500);
     }
+    for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
+    return res;
   }
 };
 
-/* ─── Routes ──────────────────────────────────────────────────────────── */
+async function route(request, env, ctx) {
+  const { pathname } = new URL(request.url);
+  const is = (method, path) => request.method === method && pathname === path;
+  const isDelete = request.method === "DELETE" && pathname.startsWith("/media/");
+  if (!is("PUT", "/upload") && !is("POST", "/cleanup") && !is("GET", "/status") && !isDelete) return json({ error: "Not found" }, 404);
 
-async function upload(request, env) {
-  const uid = await requireUser(request, env);
+  const user = await requireUser(request, env);
+  if (!isConfigured(env)) throw httpError(503, "Media storage isn't set up yet.");
+  if (isDelete) return remove(env, user, pathname);
+  if (pathname === "/upload") return store(request, env, ctx, user);
+  if (pathname === "/cleanup") return cleanup(env, user);
+  return status(env, user);
+}
+
+/* ─── Upload ──────────────────────────────────────────────────────────── */
+
+async function store(request, env, ctx, { uid, verified }) {
+  if (!verified) throw httpError(403, "Confirm your email address before uploading.");
   const type = (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
   const spec = TYPES[type];
-  if (!spec) throw httpError(415, "Only JPEG photos and MP4, MOV or WebM videos can be uploaded.");
+  if (!spec) throw httpError(415, "Only JPEG, PNG and WebP photos and MP4, MOV and WebM videos can be uploaded.");
   const size = Number(request.headers.get("content-length"));
-  if (!size) throw httpError(411, "The upload is missing its size.");
-  if (size > spec.max) throw httpError(413, `That file is too large (limit ${spec.max / 1024 / 1024} MB).`);
+  if (!size || !request.body) throw httpError(411, "The upload is missing its size.");
+  if (size > spec.max) throw httpError(413, `That file is too large (limit ${spec.max / MB} MB).`);
 
-  if ((await usedBytes(env, uid)) + size > USER_QUOTA) {
-    throw httpError(413, "You've used all your media storage. Delete some posts with photos or clips to free up space.");
+  // Look at the first bytes before anything leaves for Cloudinary.
+  const first = await readStart(request.body, 16);
+  if (!spec.magic(first)) throw httpError(415, "That file doesn't look like a valid photo or video.");
+
+  if ((await usageStatus(env)).level === "paused") throw httpError(503, "Photo and video uploads are paused for now. You can still post text.");
+
+  const release = await reserveSpace(env, uid, size);
+  const id = `rune/${uid}/${crypto.randomUUID().replaceAll("-", "")}`;
+  let saved = false;
+  try {
+    const params = { allowed_formats: spec.formats, overwrite: "false", public_id: id };
+    if (spec.kind === "video") {
+      params.eager = `${POSTER}/jpg${type === "video/quicktime" ? `|${MP4}/mp4` : ""}`;
+      params.eager_async = "true"; // required for clips over 40 MB on the free plan
+    }
+    const file = await upload(env, { kind: spec.kind, params, body: request.body, first, size });
+
+    // Trust what Cloudinary measured, not what the browser said.
+    if (file.public_id !== id) throw new Error("Cloudinary stored the file under another name");
+    if (file.bytes > spec.max) throw httpError(413, `That file is too large (limit ${spec.max / MB} MB).`);
+    if (!(file.width > 0 && file.height > 0 && file.width <= MAX_EDGE && file.height <= MAX_EDGE)) throw httpError(415, "That file's dimensions aren't supported.");
+    if (spec.kind === "video" && !(file.duration > 0 && file.duration <= MAX_SECONDS)) throw httpError(413, `Clips can be up to ${Math.floor(MAX_SECONDS)} seconds long.`);
+    await checkSpaceAfter(env, uid);
+
+    // MOV and HEVC don't play in every browser, so those are shown as MP4 (H.264).
+    let ext = file.format, version = "";
+    if (spec.kind === "video" && (type === "video/quicktime" || ext === "mov" || /hevc|h265/i.test(file.video?.codec || ""))) {
+      if (type !== "video/quicktime") await makeMp4(env, id);
+      ext = "mp4";
+      version = `${MP4}/`;
+    }
+    const url = `https://res.cloudinary.com/${env.CLOUDINARY_CLOUD_NAME}/${spec.kind}/upload/${version}v${file.version}/${id}.${ext}`;
+    saved = true;
+    return json({ id, url, type: spec.kind, w: file.width, h: file.height }, 201);
+  } finally {
+    release(saved);
+    // After any failure the file may or may not exist, so delete it to be sure.
+    // If this fails too, the next cleanup finds it.
+    if (!saved) ctx.waitUntil(destroy(env, spec.kind, id).catch(() => {}));
   }
-
-  const key = `media/${uid}/${crypto.randomUUID().replaceAll("-", "")}.${spec.ext}`;
-  await env.BUCKET.put(key, request.body, { httpMetadata: { contentType: type } });
-
-  // Check the file really is what it claims to be; remove it if not.
-  const head = await env.BUCKET.get(key, { range: { offset: 0, length: 16 } });
-  const bytes = new Uint8Array(head ? await head.arrayBuffer() : []);
-  if (!spec.magic(bytes)) {
-    await env.BUCKET.delete(key);
-    throw httpError(415, "That file doesn't look like a valid photo or video.");
-  }
-  return json({ key }, 201);
 }
 
-async function serve(request, env, url) {
-  const key = decodeURIComponent(url.pathname.slice(1));
-  const m = KEY_RE.exec(key);
-  if (!m) return json({ error: "Not found" }, 404);
-
-  const object = await env.BUCKET.get(key, { range: request.headers, onlyIf: request.headers });
-  if (!object) return json({ error: "Not found" }, 404);
-
-  const headers = new Headers();
-  headers.set("content-type", CONTENT_TYPE_BY_EXT[m[3]]); // never trust stored metadata for this
-  headers.set("etag", object.httpEtag);
-  headers.set("cache-control", "public, max-age=31536000, immutable");
-  headers.set("accept-ranges", "bytes");
-  headers.set("x-content-type-options", "nosniff");
-  headers.set("content-security-policy", "default-src 'none'; sandbox");
-  headers.set("cross-origin-resource-policy", "cross-origin");
-
-  if (!("body" in object)) return new Response(null, { status: 304, headers }); // matched If-None-Match
-  const body = request.method === "HEAD" ? null : object.body;
-  if (object.range && request.headers.has("range")) {
-    const r = object.range;
-    const offset = "suffix" in r ? object.size - r.suffix : r.offset ?? 0;
-    const length = "suffix" in r ? r.suffix : r.length ?? object.size - offset;
-    headers.set("content-range", `bytes ${offset}-${offset + length - 1}/${object.size}`);
-    headers.set("content-length", String(length));
-    return new Response(body, { status: 206, headers });
+// Reads at least n bytes (or everything, if shorter) and leaves the rest of the stream unread.
+async function readStart(stream, n) {
+  const reader = stream.getReader();
+  let bytes = new Uint8Array(0);
+  while (bytes.length < n) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const joined = new Uint8Array(bytes.length + value.length);
+    joined.set(bytes);
+    joined.set(value, bytes.length);
+    bytes = joined;
   }
-  headers.set("content-length", String(object.size));
-  return new Response(body, { status: 200, headers });
+  reader.releaseLock();
+  return bytes;
 }
 
-async function remove(request, env, url) {
-  const uid = await requireUser(request, env);
-  const key = decodeURIComponent(url.pathname.slice(1));
-  const m = KEY_RE.exec(key);
-  if (!m) return json({ error: "Not found" }, 404);
-  if (m[1] !== uid) throw httpError(403, "You can only delete your own files.");
-  await env.BUCKET.delete(key);
+/* ─── Storage per person ──────────────────────────────────────────────── */
+
+const quota = (env) => (Number(env.USER_QUOTA_MB) || 300) * MB;
+const fullError = () => httpError(413, "You've used all your media storage. Delete some posts with photos or clips to free up space.");
+const stored = new Map();  // uid -> { bytes, at }: a recent total, to save Admin API calls
+const pending = new Map(); // uid -> bytes being uploaded right now
+
+// Holds space for an upload so several at once can't slip past the limit together.
+async function reserveSpace(env, uid, size) {
+  let entry = stored.get(uid);
+  if (!entry || Date.now() - entry.at > 60000) {
+    const files = await listFiles(env, uid);
+    entry = { bytes: files.reduce((sum, f) => sum + f.bytes, 0), at: Date.now() };
+    if (stored.size > 1000) stored.clear();
+    stored.set(uid, entry);
+  }
+  const waiting = pending.get(uid) || 0;
+  if (entry.bytes + waiting + size > quota(env)) throw fullError();
+  pending.set(uid, waiting + size);
+  return (saved) => {
+    const left = (pending.get(uid) || 0) - size;
+    if (left > 0) pending.set(uid, left); else pending.delete(uid);
+    const now = stored.get(uid);
+    if (saved && now) now.bytes += size;
+  };
+}
+
+// Uploads handled by other copies of this Worker aren't in `pending`. Once
+// someone is past half their space, count again after storing the file.
+async function checkSpaceAfter(env, uid) {
+  const known = (stored.get(uid)?.bytes || 0) + (pending.get(uid) || 0);
+  if (known < quota(env) / 2) return;
+  const files = await listFiles(env, uid);
+  if (files.reduce((sum, f) => sum + f.bytes, 0) > quota(env)) {
+    stored.delete(uid);
+    throw fullError();
+  }
+}
+
+/* ─── Delete and clean up ─────────────────────────────────────────────── */
+
+async function remove(env, user, pathname) {
+  const { uid } = user;
+  const m = /^\/media\/(image|video)\/(.+)$/.exec(pathname);
+  const owner = m && ID_RE.exec(m[2])?.[1];
+  if (!owner) return json({ error: "Not found" }, 404);
+  if (owner !== uid) throw httpError(403, "You can only delete your own files.");
+  if ((await idsInUse(env, user, [m[2]])).size) throw httpError(409, "A post still uses this file. Delete the post first.");
+  await destroy(env, m[1], m[2]);
+  stored.delete(uid);
   return new Response(null, { status: 204 });
 }
 
-/* ─── Helpers ─────────────────────────────────────────────────────────── */
+// Deletes this person's uploads that are over a day old and in no post: ones
+// left behind by a closed tab, a lost connection, or a delete that failed.
+async function cleanup(env, user) {
+  const { uid } = user;
+  const before = Date.now() - ABANDONED_MS;
+  const old = (await listFiles(env, uid)).filter((f) => ID_RE.exec(f.id)?.[1] === uid && f.created < before); // a missing date is never "old"
+  // A random sample, so someone with thousands of files gets them all checked over time.
+  for (let i = old.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [old[i], old[j]] = [old[j], old[i]];
+  }
+  const sample = old.slice(0, CLEANUP_CHECK);
+  const used = await idsInUse(env, user, sample.map((f) => f.id)); // throws, deleting nothing, if unsure
+  const abandoned = sample.filter((f) => !used.has(f.id)).slice(0, CLEANUP_DELETE);
+  const results = await Promise.allSettled(abandoned.map((f) => destroy(env, f.kind, f.id)));
+  stored.delete(uid);
+  return json({ checked: sample.length, deleted: results.filter((r) => r.status === "fulfilled").length });
+}
 
-async function usedBytes(env, uid) {
-  let total = 0;
-  let cursor;
-  do {
-    const page = await env.BUCKET.list({ prefix: `media/${uid}/`, cursor, limit: 1000 });
-    for (const o of page.objects) total += o.size;
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  return total;
+/* ─── Status ──────────────────────────────────────────────────────────── */
+
+async function status(env, { uid }) {
+  const usage = await usageStatus(env);
+  const admins = (env.ADMIN_UIDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return json({ uploads: usage.level === "paused" ? "paused" : "open", ...(admins.includes(uid) && { usage }) });
 }
 
 function corsHeaders(request, env) {
   const origin = request.headers.get("origin");
   const allowed = (env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
   const headers = {
-    "access-control-allow-methods": "GET, HEAD, PUT, DELETE, OPTIONS",
-    "access-control-allow-headers": "authorization, content-type, range",
-    "access-control-expose-headers": "content-length, content-range",
+    "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
+    "access-control-allow-headers": "authorization, content-type",
     "access-control-max-age": "86400",
     vary: "origin"
   };
   if (origin && allowed.includes(origin)) headers["access-control-allow-origin"] = origin;
   return headers;
-}
-
-const json = (data, status = 200, extra = {}) =>
-  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...extra } });
-
-function httpError(status, message) {
-  return Object.assign(new Error(message), { status });
-}
-
-/* ─── Firebase ID token verification ──────────────────────────────────── */
-
-let jwksCache = { keys: null, expires: 0 };
-
-async function googleKeys() {
-  if (jwksCache.keys && Date.now() < jwksCache.expires) return jwksCache.keys;
-  const res = await fetch(JWKS_URL);
-  if (!res.ok) throw new Error("Couldn't fetch Google signing keys");
-  const { keys } = await res.json();
-  const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get("cache-control") || "")?.[1] || 3600);
-  jwksCache = { keys, expires: Date.now() + maxAge * 1000 };
-  return keys;
-}
-
-const b64urlBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const b64urlJSON = (s) => JSON.parse(new TextDecoder().decode(b64urlBytes(s)));
-
-async function requireUser(request, env) {
-  const auth = request.headers.get("authorization") || "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  const parts = token.split(".");
-  if (parts.length !== 3) throw httpError(401, "Please sign in again.");
-
-  let header, payload;
-  try {
-    header = b64urlJSON(parts[0]);
-    payload = b64urlJSON(parts[1]);
-  } catch {
-    throw httpError(401, "Please sign in again.");
-  }
-
-  const project = env.PROJECT_ID;
-  const now = Math.floor(Date.now() / 1000);
-  const claimsOk =
-    payload.aud === project &&
-    payload.iss === `https://securetoken.google.com/${project}` &&
-    typeof payload.sub === "string" && payload.sub.length > 0 && payload.sub.length <= 128 &&
-    payload.exp > now - 30 && payload.iat <= now + 30;
-  if (!claimsOk) throw httpError(401, "Please sign in again.");
-
-  // The local Firebase emulator issues unsigned tokens. Accept them only for
-  // a "demo-" project and only when DEV_EMULATOR is set (in .dev.vars, which
-  // `wrangler deploy` never uploads).
-  if (header.alg === "none") {
-    if (env.DEV_EMULATOR === "1" && project.startsWith("demo-")) return payload.sub;
-    throw httpError(401, "Please sign in again.");
-  }
-
-  if (header.alg !== "RS256" || !header.kid) throw httpError(401, "Please sign in again.");
-  const jwk = (await googleKeys()).find((k) => k.kid === header.kid);
-  if (!jwk) throw httpError(401, "Please sign in again.");
-  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-  const valid = await crypto.subtle.verify(
-    "RSASSA-PKCS1-v1_5", key, b64urlBytes(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
-  );
-  if (!valid) throw httpError(401, "Please sign in again.");
-  return payload.sub;
 }

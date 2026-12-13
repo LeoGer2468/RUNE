@@ -6,33 +6,60 @@ const SDK = "https://www.gstatic.com/firebasejs/13.4.0";
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
-const FEED_LIMIT = 50;
+const FEED_LIMIT = 30;     // posts fetched at a time
 const SEARCH_WINDOW = 100; // Explore search looks through this many recent posts
 const LONG_POST = 600;     // characters before a post is shown as long-form
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
+const RESERVED_RE = /^(.*_)?(rune|runeonline|shards|admin|administrator|moderator|mod|official|staff|support|security|system)(_.*)?$/; // must match firestore.rules
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// How often things can be done. The rules enforce these; here they're only used
+// to explain. gap: seconds between two. cap: an hour's worth, with newCap for
+// accounts under a day old. min: shorter texts can be repeated.
+const LIMITS = {
+  post: { gap: 15, newCap: 5, cap: 20, min: 1, word: "posts" },
+  reply: { gap: 3, newCap: 20, cap: 100, min: 20, word: "replies" },
+  message: { gap: 0, newCap: 300, cap: 300, word: "messages" },
+  follow: { gap: 0, newCap: 20, cap: 60, word: "follows" },
+  report: { gap: 3, newCap: 20, cap: 20, word: "reports" }
+};
+const REASONS = { // ids must match reportOk() in firestore.rules
+  spam: "Spam or repeated posting", harassment: "Harassment or threats", hate: "Hate or discrimination", violence: "Violence or incitement",
+  sexual: "Sexual content or intimate images", impersonation: "Pretending to be someone else", scam: "A scam or malicious link",
+  copyright: "Uses someone's work without permission", illegal: "Something else illegal", other: "Something else"
+};
 const AVATAR_PX = 256;
 const AVATAR_MAX_CHARS = 150000; // must match validAvatar() in firestore.rules
-// Photos and clips (stored in Cloudflare R2 through the media Worker; see worker/).
+// Photos and clips (stored in Cloudinary through the media Worker; see worker/).
 const MAX_PHOTOS = 4;
 const PHOTO_EDGE = 2048;            // longest side after resizing
 const PHOTO_INPUT_MAX = 30 * 1024 * 1024;
+const PHOTO_MAX_BYTES = 8 * 1024 * 1024;  // must match the Worker
+const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const CLIP_MAX_BYTES = 50 * 1024 * 1024; // must match the Worker
 const CLIP_MAX_SECONDS = 60;
 const CLIP_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
-const MEDIA_KEY_RE = /^media\/[A-Za-z0-9]{1,128}\/[a-f0-9]{32}\.(jpg|mp4|mov|webm)$/;
+// Delivery URLs saved with posts: .../<cloud>/<image|video>/upload/[<mp4 version>/]v<n>/rune/<uid>/<id>.<ext>
+const MEDIA_URL_RE = /^(https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/(image|video)\/upload\/)(?:[a-z0-9_,]+\/)?(v\d+\/(rune\/[A-Za-z0-9]{1,128}\/[a-f0-9]{32}))\.(?:jpg|png|webp|mp4|webm)$/;
+// Versions Cloudinary makes of a file. Each one counts towards the monthly
+// allowance the first time, so there are only these three.
+const POSTER = "c_limit,q_auto,so_0,w_720"; // a clip's first frame; must match the Worker
+const PHOTO_SMALL = "c_limit,f_auto,q_auto,w_640";
+const PHOTO_LARGE = "c_limit,f_auto,q_auto,w_1280";
 const CLIPS_LIMIT = 30;
 
-// The starting channels. Must match channelIds() in firestore.rules.
+// The starting channels. Ids must match channelIds() in firestore.rules.
+// Each has a dye (a colour class in styles.css) and a mark (see MARKS).
 const CHANNELS = [
-  { id: "general", name: "The Commons", description: "A place to talk about whatever is on your mind." },
-  { id: "photography", name: "Photography", description: "Photos, techniques, visual stories, and inspiration." },
-  { id: "technology", name: "Technology", description: "Interesting tools, ideas, software, and the web." },
-  { id: "programming", name: "Programming", description: "Code, projects, questions, and things you built." },
-  { id: "gaming", name: "Gaming", description: "Games you're playing, making, and recommending." },
-  { id: "art", name: "Art", description: "Drawing, painting, design, and making things by hand." },
-  { id: "music", name: "Music", description: "What you're listening to, playing, or writing." },
-  { id: "movies", name: "Movies", description: "Films worth watching and talking about." }
+  { id: "general", dye: "woad", name: "The Commons", description: "The common room. No subject required." },
+  { id: "photography", dye: "iron", name: "Photography", description: "Pictures, and how you got them." },
+  { id: "technology", dye: "moss", name: "Technology", description: "Tools worth keeping and software worth arguing about." },
+  { id: "programming", dye: "walnut", name: "Programming", description: "Things you built. Things that broke." },
+  { id: "gaming", dye: "orchil", name: "Gaming", description: "What you're playing, and what you're building." },
+  { id: "art", dye: "madder", name: "Art", description: "Work made by hand, finished or not." },
+  { id: "music", dye: "weld", name: "Music", description: "What's on repeat, and what you're writing." },
+  { id: "movies", dye: "ochre", name: "Movies", description: "Films worth staying up for." }
 ].sort((a, b) => a.name.localeCompare(b.name));
+const DYES = ["woad", "iron", "moss", "walnut", "orchil", "madder", "weld", "ochre"];
 
 let fb = null;              // Firebase modules + instances
 let me = null;              // the signed-in user's profile + email
@@ -49,56 +76,135 @@ let feedMode = "for-you";
 let profileTab = "posts";
 let renderToken = 0;
 let mediaBase = "";         // media Worker URL from config.js; "" = photos and clips are off
+let mediaStatus = null;     // the Worker's answer about uploads (and credit usage, for admins)
 let pendingMedia = [];      // files attached in the composer: { blob, type, kind, w, h, url }
-const postCache = new Map(); // id -> post, for things like deleting a post's files
+const postCache = new Map(); // id -> post, for menus and deleting a post's files
+const commentCache = new Map(); // id -> { ...comment, postId }
+let visitor = false;        // known to be signed out
+let bootFailed = false;     // Firebase didn't load
+let blocked = new Set();    // people I've blocked
+let muted = new Set();      // people I've muted
+let isModerator = false;    // decides what's shown; the rules decide what's allowed
+let suspension = null;      // { reason, until } while I'm suspended
+let saved = new Map();      // post id -> when I saved it
+const quoted = new Map();   // id -> a post that another post quotes, or null if it's gone
+let pendingQuote = "";      // the post being quoted in the composer
+const olderPages = [];      // one function per "Older posts" button
 
-/* ─── Icons (24px line icons, drawn for RUNE) ─────────────────────────── */
+/* ─── Icons and marks ─────────────────────────────────────────────────── */
+// RUNE's own icons, on a 24px grid, and they follow the same rule as the marks
+// below: strokes run upright or at a slant, never level, and never curve.
 const ICONS = {
-  home: '<path d="M4 10.5 12 4l8 6.5V20h-5.5v-5.5h-5V20H4z"/>',
-  explore: '<circle cx="12" cy="12" r="8"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
-  live: '<circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>',
-  clips: '<rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="m10.5 9.5 4 2.5-4 2.5z"/>',
-  channels: '<path d="M9.5 4 8 20M16 4l-1.5 16M4.5 9h15M4 15h15"/>',
-  dms: '<path d="M4.5 5.5h15v10h-9l-4 3.5v-3.5h-2z"/>',
-  bell: '<path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5zM10 20.5h4"/>',
-  settings: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
-  heart: '<path d="M12 19.5s-7-4.3-7-9.3A3.7 3.7 0 0 1 12 8a3.7 3.7 0 0 1 7 2.2c0 5-7 9.3-7 9.3z"/>',
-  reply: '<path d="M4.5 5.5h15v10h-9l-4 3.5v-3.5h-2z"/>',
-  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
-  link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1-1"/>',
-  user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5a7 7 0 0 1 14 0"/>',
-  send: '<path d="M4.5 12 19.5 5l-4 14-3.5-5.5z"/><path d="m12 13.5 7.5-8.5"/>',
-  calendar: '<rect x="4" y="5.5" width="16" height="14" rx="1.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>',
-  image: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.6"/><path d="m4.5 17.5 5-5 3.5 3.5 2.5-2.5 4 4"/>',
-  close: '<path d="m7 7 10 10M17 7 7 17"/>'
+  home: "M4 21V10l8-7 8 7v11M12 21v-7",
+  explore: "M12 2l10 10-10 10L2 12zM15.5 8.5L13.5 13.5 8.5 15.5 10.5 10.5z",
+  channels: "M3 7l4.5-2.5v13L3 20zM9.8 7l4.5-2.5v13L9.8 20zM16.6 7l4.5-2.5v13L16.6 20z",
+  clips: "M6 3v18l14-9z",
+  live: "M12 9l3 3-3 3-3-3zM7 5l-5 7 5 7M17 5l5 7-5 7",
+  dms: "M3 8.5L12 3l9 5.5v9L12 21l-9-3.5zM3 8.5l9 6 9-6",
+  bell: "M12 4l6 5v6l3 3.5-9 2.5-9-2.5L6 15V9zM12 4V1.5",
+  saved: "M6 3l6 2.5L18 3v18l-6-5-6 5z",
+  settings: "M7 2v6M7 14v8M7 8l3 3-3 3-3-3zM17 2v8M17 16v6M17 10l3 3-3 3-3-3z",
+  heart: "M12 21L3 11.5v-4l4.5-4L12 8l4.5-4.5 4.5 4v4z",
+  reply: "M12 3l9 4.5v8L12 20l-4-2-5 3.5v-14z",
+  quote: "M10 4L4 12v7l6-3.5v-5M20 4l-6 8v7l6-3.5v-5",
+  trash: "M6 9v10l6 3 6-3V9M3 7l9-4 9 4M12 11v6",
+  link: "M9 15l6-6M8 10.5L3.5 15 9 20.5l4.5-4.5M16 13.5L20.5 9 15 3.5 10.5 8",
+  user: "M10 3l4 4-4 4-4-4zM3 21v-3l7-4 7 4v3M18 9l4-4M18 5l4 4",
+  people: "M9 4l4 4-4 4-4-4zM2 21v-2.5L9 15l7 3.5V21M16 5l3.5 3.5L16 12M18 16l4 2v3",
+  send: "M21 3L3 10.5l7 3.5 3.5 7zM21 3L10 14",
+  calendar: "M4 6l8 2 8-2v13l-8 2.5L4 19zM8 3v4M16 3v4M12 12v5",
+  image: "M3 4v16M21 4v16M3 19l6-8 5 7 3-3.5 4 4.5M15 5l2.5 2.5L15 10l-2.5-2.5z",
+  close: "M5 5l14 14M19 5L5 19",
+  back: "M15 4l-8 8 8 8",
+  prev: "M15 4l-8 8 8 8",
+  next: "M9 4l8 8-8 8",
+  pen: "M4 20l1.5-5.5L16 4l4 4L9.5 18.5zM13 7l4 4",
+  pin: "M8 3l8 2v5l3 4-7 2-7-2 3-4zM12 16v6",
+  search: "M10 2.5l7.5 7.5-7.5 7.5L2.5 10zM14 14l7.5 7.5",
+  sun: "M12 7.5l4.5 4.5-4.5 4.5L7.5 12zM12 1.5v3M12 19.5v3M4 4l2.5 2.5M17.5 17.5L20 20M4 20l2.5-2.5M17.5 6.5L20 4",
+  moon: "M11 3L5 6.5 3 13l4 6.5 7 1.5 5.5-4L21 13l-6 1-4.5-4z",
+  play: '<path fill="currentColor" d="M7 4v16l13-8z"/>',
+  more: '<path fill="currentColor" stroke="none" d="M4.5 9.7L6.8 12l-2.3 2.3L2.2 12zM12 9.7l2.3 2.3-2.3 2.3L9.7 12zM19.5 9.7l2.3 2.3-2.3 2.3-2.3-2.3z"/>',
+  flag: "M5 22V3l7 3 7-3v11l-7 3-7-3",
+  block: "M12 2l10 10-10 10L2 12zM7 7l10 10",
+  mute: "M11 4v16l-7-5V9zM15 9l6 6M21 9l-6 6",
+  unmute: "M11 4v16l-7-5V9zM14.5 9l3 3-3 3M18 5l4 7-4 7",
+  shield: "M12 2.5L20 6v8l-8 7.5L4 14V6z",
+  logout: "M10 3L4 6v12l6 3M11 7l5 5-5 5M16.5 7l5 5-5 5"
 };
 const icon = (name) =>
-  `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+  `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-miterlimit="10" aria-hidden="true">${ICONS[name]?.startsWith("<") ? ICONS[name] : `<path d="${ICONS[name] || ""}"/>`}</svg>`;
 $$("[data-icon]").forEach((el) => el.insertAdjacentHTML("afterbegin", icon(el.dataset.icon)));
+
+// One mark per channel, on a 48px grid. The rule: only vertical and diagonal
+// strokes, the way runes are cut across wood grain. These are original
+// drawings, not historical runes; keep it that way when adding channels.
+const MARKS = {
+  general: "M18 9l14 15-14 15L4 24zM30 9l14 15-14 15-14-15z",
+  photography: "M24 4l20 20-20 20L4 24zM24 15l9 9-9 9-9-9z",
+  technology: "M24 4l17 10v20L24 44 7 34V14zM7 14l17 10 17-10M24 24v20",
+  programming: "M15 11L4 24l11 13M33 11l11 13-11 13M28 6l-8 36",
+  gaming: "M24 4l6.5 6.5L24 17l-6.5-6.5zM24 31l6.5 6.5L24 44l-6.5-6.5zM10.5 17.5L17 24l-6.5 6.5L4 24zM37.5 17.5L44 24l-6.5 6.5L31 24z",
+  art: "M24 44L10 24 24 4l14 20zM24 44V22",
+  music: "M6 19v10M15 11v26M24 4v40M33 13v22M42 19v10",
+  movies: "M8 5v38l34-19zM18 18v12l11-6z",
+  live: "M24 18l6 6-6 6-6-6zM14 11L5 24l9 13M34 11l9 13-9 13"
+};
+const mark = (id) =>
+  `<svg class="mark" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.6" stroke-miterlimit="10" aria-hidden="true"><path d="${MARKS[id] || MARKS.general}"/></svg>`;
+const channelTile = (c) => `<span class="tile dye-${c.dye}" aria-hidden="true">${mark(c.id)}</span>`;
 
 /* ─── Helpers ─────────────────────────────────────────────────────────── */
 function escapeHTML(s = "") {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
-const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+// People without a picture get a dye colour too, always the same one.
+const dyeFor = (text = "") => DYES[[...String(text)].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7) % DYES.length];
+const personDye = (p) => (DYES.includes(p?.dye) ? p.dye : dyeFor(p?.username));
+const plural = (n, w, many = w + "s") => `${n} ${n === 1 ? w : many}`;
 const toDate = (ts) => (ts?.toDate ? ts.toDate() : new Date());
 const safeAvatar = (a) => typeof a === "string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(a);
 
-// size: "" (36px), "sm" (28px), "lg" (76px), "xl" (104px)
+// size: "" (40px), "sm" (28px), "lg" (72px), "xl" (112px)
 function avatar(person, size = "") {
   const name = person?.displayName || "?";
   const cls = `avatar${size ? " avatar-" + size : ""}`;
   if (safeAvatar(person?.avatar)) return `<img class="${cls}" src="${person.avatar}" alt="" loading="lazy">`;
-  return `<span class="${cls}" aria-hidden="true">${escapeHTML(name.trim().charAt(0).toUpperCase() || "?")}</span>`;
+  return `<span class="${cls} dye-${personDye(person)}" aria-hidden="true">${escapeHTML(name.trim().charAt(0).toUpperCase() || "?")}</span>`;
 }
+
+// Links, @names and #tags inside what people write. Everything else is escaped.
+const RICH_RE = /(https?:\/\/[^\s<>"]+)|(?<![\w@/&])@([a-zA-Z0-9_]{3,20})(?!\w)|(?<![\p{L}\p{N}_#&/])#(?=[\p{N}_]*\p{L})([\p{L}\p{N}_]{2,30})(?![\p{L}\p{N}_])/gu;
+function richText(raw) {
+  let out = "", at = 0;
+  for (const m of raw.matchAll(RICH_RE)) {
+    out += escapeHTML(raw.slice(at, m.index));
+    at = m.index + m[0].length;
+    if (m[1]) {
+      // Punctuation after an address belongs to the sentence, not the link.
+      let url = m[1].replace(/[.,;:!?'\u2019\u201d]+$/, "");
+      if (url.endsWith(")") && !url.includes("(")) url = url.slice(0, -1).replace(/[.,;:!?]+$/, "");
+      at -= m[1].length - url.length;
+      const label = url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
+      out += `<a class="in-text" href="${escapeHTML(url)}" target="_blank" rel="noopener nofollow ugc">${escapeHTML(label.length > 48 ? label.slice(0, 47) + "…" : label)}</a>`;
+    } else if (m[2]) out += `<a class="in-text" href="#/u/${m[2].toLowerCase()}">@${m[2]}</a>`;
+    else out += `<a class="in-text" href="#/t/${encodeURIComponent(m[3].toLowerCase())}">#${escapeHTML(m[3])}</a>`;
+  }
+  return out + escapeHTML(raw.slice(at));
+}
+const tagsIn = (raw) => [...new Set([...raw.matchAll(RICH_RE)].filter((m) => m[3]).map((m) => m[3].toLowerCase()))].slice(0, 5);
+// A text with more than ten @ signs tells nobody; the rules say the same.
+const namesIn = (raw) => (raw.split("@").length > 11 ? [] : [...new Set([...raw.matchAll(RICH_RE)].filter((m) => m[2]).map((m) => m[2].toLowerCase()))]);
 
 let toastTimer;
 function toast(msg) {
   const el = $("#toast");
   el.textContent = msg;
-  el.classList.add("show");
+  // Re-opening the popover keeps the toast above any open dialog.
+  if (el.matches(":popover-open")) el.hidePopover();
+  el.showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+  toastTimer = setTimeout(() => el.matches(":popover-open") && el.hidePopover(), 2800);
 }
 
 function timeAgo(date) {
@@ -110,16 +216,64 @@ function timeAgo(date) {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-const OFFLINE_MSG = "Can't reach the RUNE server. Check your connection and try again.";
+const OFFLINE_MSG = "RUNE is out of reach. Check your connection and try again.";
 const isNetworkError = (e) => !!e && /network|unavailable|deadline|offline|fetch/i.test(`${e.code} ${e.message}`);
 
-function fail(error, msg = "Something went wrong. Please try again.") {
+// An error whose message is written for the person reading it.
+class Notice extends Error {}
+
+function fail(error, msg = "That didn't work. Try again.") {
+  if (error instanceof Notice) return toast(error.message);
   console.error(error);
   toast(isNetworkError(error) ? OFFLINE_MSG : msg);
 }
 
+/* ─── Who may act, and how often ──────────────────────────────────────── */
+const isVerified = () => !!fb.auth.currentUser?.emailVerified;
+// Posting, replying, messaging, liking and following need a confirmed email and
+// no suspension. The rules check the same; this says why before they refuse.
+function checkMayAct() {
+  if (suspension) throw new Notice("Your account is suspended. Settings has the details.");
+  if (!isVerified()) throw new Notice("Confirm your email first. The link is in your inbox.");
+}
+
+async function fingerprint(text) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Works out the next "turn" for this kind of action (see /limits in the rules).
+// Returns a function that adds it to the write it belongs to. id is the new document.
+async function takeTurn(kind, id, text) {
+  const { doc, getDoc, serverTimestamp, db } = fb;
+  const limit = LIMITS[kind];
+  const ref = doc(db, "limits", me.id, "turns", kind);
+  const old = (await getDoc(ref)).data();
+  const recent = [];
+  if (text !== undefined) {
+    const mark = text.length < limit.min ? "" : await fingerprint(text);
+    if (mark && old?.recent.includes(mark)) throw new Notice(`You've already ${kind === "post" ? "posted" : "said"} exactly that.`);
+    recent.push(mark, ...(old?.recent || []).slice(0, 4));
+  }
+  const fresh = (batch) => batch.set(ref, { at: serverTimestamp(), start: serverTimestamp(), n: 1, last: id, recent });
+  if (!old) return fresh;
+  const since = (Date.now() - toDate(old.at)) / 1000;
+  // Less than zero means this device's clock is behind, so leave it to the rules.
+  const wait = limit.gap && since >= 0 ? limit.gap + 1 - since : 0;
+  if (wait > 4) throw new Notice(`Give it ${Math.ceil(wait)} seconds before the next one.`);
+  if (wait > 0) await new Promise((done) => setTimeout(done, wait * 1000));
+  // A new hour starts a minute late, in case the clock is a little ahead.
+  if (Date.now() - toDate(old.start) > 61 * 60000) return fresh;
+  const cap = Date.now() - toDate(me.createdAt) < 24 * 60 * 60 * 1000 ? limit.newCap : limit.cap;
+  if (old.n >= cap) {
+    const again = new Date(toDate(old.start).getTime() + 61 * 60000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    throw new Notice(`That's ${cap} ${limit.word} in an hour, which is the limit${cap < limit.cap ? " for a new account" : ""}. You can carry on at ${again}.`);
+  }
+  return (batch) => batch.update(ref, { at: serverTimestamp(), n: old.n + 1, last: id, recent });
+}
+
 // Two-step confirm for destructive buttons, without a popup.
-function confirmed(btn, label = "Confirm delete") {
+function confirmed(btn, label) {
   if (btn.dataset.armed) return true;
   btn.dataset.armed = "1";
   const original = btn.innerHTML;
@@ -134,6 +288,30 @@ function confirmed(btn, label = "Confirm delete") {
   return false;
 }
 
+/* ─── Theme ───────────────────────────────────────────────────────────── */
+// The preference ("system", "light" or "dark") is per device. index.html
+// applies it before first paint; this keeps it in step afterwards.
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+function themePref() {
+  try { return localStorage.getItem("rune-theme") || "system"; } catch { return "system"; }
+}
+function applyTheme(pref = themePref()) {
+  const dark = pref === "dark" || (pref !== "light" && darkQuery.matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  $('meta[name="theme-color"]').content = dark ? "#0a1814" : "#17362e";
+  const toggle = $("#theme-toggle");
+  toggle.innerHTML = icon(dark ? "sun" : "moon");
+  toggle.title = dark ? "Switch to light theme" : "Switch to dark theme";
+  toggle.setAttribute("aria-label", toggle.title);
+  $$('input[name="theme"]').forEach((i) => (i.checked = i.value === pref));
+}
+function setTheme(pref) {
+  try { localStorage.setItem("rune-theme", pref); } catch { /* private window: applies until reload */ }
+  applyTheme(pref);
+}
+darkQuery.addEventListener("change", () => applyTheme());
+applyTheme();
+
 /* ─── Boot ────────────────────────────────────────────────────────────── */
 async function boot() {
   const cfg = window.RUNE_CONFIG || {};
@@ -142,7 +320,7 @@ async function boot() {
     $("#setup-notice").classList.remove("hidden");
     $("#auth-form").classList.add("hidden");
     $(".auth-switch").classList.add("hidden");
-    showAuth();
+    signedOut();
     return;
   }
   try {
@@ -161,7 +339,9 @@ async function boot() {
     }
   } catch (e) {
     console.error(e);
-    $("#boot").textContent = "Couldn't load RUNE. Check your connection and reload.";
+    $("#boot-msg").textContent = "RUNE didn't load. Check your connection, then reload.";
+    bootFailed = true;
+    signedOut(); // the public pages still work
     return;
   }
 
@@ -169,17 +349,35 @@ async function boot() {
     if (!user) {
       // After a real log out, start the next session at Home. (On first load a
       // signed-out visitor keeps their link, e.g. #/u/alice, for after login.)
+      if (me) forgetDraft();
       if (me) history.replaceState(null, "", location.pathname + location.search);
       stopListeners(true);
       conversations = [];
+      blocked = new Set();
+      muted = new Set();
+      isModerator = false;
+      suspension = null;
+      saved = new Map();
+      quoted.clear();
+      commentCache.clear();
+      postCache.clear();
+      shownRoute = null;
       setBadge("dms", 0);
       setBadge("notifications", 0);
       me = null;
       feedMode = "for-you";
       profiles.clear();
       $("#auth-password").value = "";
-      $("#page-content").innerHTML = "";
-      showAuth();
+      // Leave nothing of this person's behind for whoever signs in next.
+      ["#page-content", "#rail", "#side-channels"].forEach((sel) => ($(sel).innerHTML = ""));
+      discardDraft();
+      closeOverlays();
+      scrollMemory.clear();
+      suggestedPeople = null;
+      exploreCache = null;
+      mediaStatus = null;
+      showUsageNotice();
+      signedOut();
     } else if (!creatingAccount && me?.id !== user.uid) {
       enterApp(user);
     }
@@ -187,16 +385,18 @@ async function boot() {
 }
 
 async function enterApp(user) {
+  visitor = false;
   try {
     const snap = await fb.getDoc(fb.doc(fb.db, "users", user.uid));
     if (!snap.exists()) throw new Error("profile missing");
     me = { id: user.uid, email: user.email, ...snap.data() };
     profiles.set(me.id, me);
-    await Promise.all([loadChannels(), loadFollowing()]);
+    await Promise.all([loadChannels(), loadFollowing(), loadSafety(), loadSaved()]);
     startGlobalListeners();
     showApp();
+    startMedia();
   } catch (e) {
-    fail(e, "Your profile couldn't be loaded.");
+    fail(e, "Your profile didn't load, so you've been logged out. Try again.");
     await fb.signOut(fb.auth);
   }
 }
@@ -217,6 +417,29 @@ async function loadFollowing() {
   const snap = await getDocs(query(collection(db, "follows"), where("followerId", "==", me.id)));
   following = new Set(snap.docs.map((d) => d.data().followingId));
 }
+
+async function loadSaved() {
+  const { collection, query, where, getDocs, db } = fb;
+  const snap = await getDocs(query(collection(db, "bookmarks"), where("uid", "==", me.id)));
+  saved = new Map(snap.docs.map((d) => [d.data().postId, toDate(d.data().createdAt)]));
+}
+
+// Who I've blocked or muted, whether I'm suspended, and whether I moderate.
+async function loadSafety() {
+  const { collection, query, where, getDocs, getDoc, doc, db } = fb;
+  const [blocks, mutes, mod, sus] = await Promise.all([
+    getDocs(query(collection(db, "blocks"), where("blockerId", "==", me.id))),
+    getDocs(query(collection(db, "mutes"), where("muterId", "==", me.id))),
+    getDoc(doc(db, "moderators", me.id)),
+    getDoc(doc(db, "suspensions", me.id))
+  ]);
+  blocked = new Set(blocks.docs.map((d) => d.data().blockedId));
+  muted = new Set(mutes.docs.map((d) => d.data().mutedId));
+  isModerator = mod.exists();
+  const s = sus.data();
+  suspension = s?.active && (!s.until || toDate(s.until) > new Date()) ? s : null;
+}
+const isHidden = (uid) => blocked.has(uid) || muted.has(uid);
 
 // Load any profiles not already cached. Firestore "in" takes up to 30 ids.
 async function loadProfiles(ids) {
@@ -257,13 +480,15 @@ function isUnread(c) {
   return !read || toDate(read) < toDate(c.updatedAt);
 }
 
+const updateMessageBadge = () => setBadge("dms", conversations.filter((c) => isUnread(c) && !isHidden(otherMemberId(c))).length);
+
 function startGlobalListeners() {
   stopListeners(true);
   const { collection, query, where, orderBy, limit, onSnapshot, db } = fb;
   // Unread notifications count.
   globalUnsubs.push(onSnapshot(
     query(collection(db, "notifications"), where("recipientId", "==", me.id), where("read", "==", false), limit(100)),
-    (snap) => setBadge("notifications", snap.size),
+    (snap) => setBadge("notifications", snap.docs.filter((d) => !isHidden(d.data().actorId)).length),
     (e) => console.error(e)
   ));
   // Conversations (for the DM list and its unread count).
@@ -271,7 +496,7 @@ function startGlobalListeners() {
     query(collection(db, "conversations"), where("members", "array-contains", me.id), orderBy("updatedAt", "desc"), limit(50)),
     async (snap) => {
       conversations = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
-      setBadge("dms", conversations.filter(isUnread).length);
+      updateMessageBadge();
       await loadProfiles(conversations.map(otherMemberId)).catch(console.error);
       const list = $("#dm-list");
       if (list) list.innerHTML = conversationListHTML();
@@ -292,6 +517,7 @@ async function profileByUsername(username) {
 /* ─── Auth screen ─────────────────────────────────────────────────────── */
 function showAuth() {
   $("#boot").classList.add("hidden");
+  $("#public").classList.add("hidden");
   $("#app").classList.add("hidden");
   $("#auth-screen").classList.remove("hidden");
   renderAuth();
@@ -300,9 +526,15 @@ function showAuth() {
 function renderAuth() {
   const signup = authMode === "signup";
   $("#signup-fields").classList.toggle("hidden", !signup);
+  $("#auth-title").textContent = signup ? "Go looking again" : "Good to see you again";
+  $("#auth-copy").textContent = signup ? "Posts, photos and clips, sorted into channels and shown newest first. Nothing is ranked, and every feed has an end." : "Everything is where you left it.";
+  $("#auth-terms").classList.toggle("hidden", !signup);
+  $("#auth-forgot").classList.toggle("hidden", signup);
+  document.title = signup ? "RUNE" : "Log in to RUNE";
+  $("#auth-wall").innerHTML = CHANNELS.map((c) => `<div class="plank dye-${c.dye}">${mark(c.id)}<p class="plank-words">${escapeHTML(c.description)}</p><h2>${escapeHTML(c.name)}</h2></div>`).join("");
   $("#auth-submit").textContent = signup ? "Create account" : "Log in";
-  $("#auth-switch-text").textContent = signup ? "Already have an account?" : "New to RUNE?";
-  $("#auth-switch").textContent = signup ? "Log in" : "Create account";
+  $("#auth-switch-text").textContent = signup ? "Been here before?" : "New here?";
+  $("#auth-switch").textContent = signup ? "Log in" : "Create an account";
   $("#auth-password").autocomplete = signup ? "new-password" : "current-password";
   $("#auth-password").placeholder = signup ? "At least 8 characters" : "Your password";
 }
@@ -319,16 +551,38 @@ $("#auth-username").addEventListener("input", (e) => {
 });
 
 const AUTH_ERRORS = {
-  "auth/email-already-in-use": "An account with this email already exists.",
-  "auth/invalid-email": "Enter a valid email address.",
-  "auth/weak-password": "Choose a stronger password.",
-  "auth/invalid-credential": "Email or password is incorrect.",
-  "auth/wrong-password": "Email or password is incorrect.",
-  "auth/user-not-found": "Email or password is incorrect.",
-  "auth/too-many-requests": "Too many attempts. Wait a moment and try again.",
-  "auth/operation-not-allowed": "Email sign-in isn't enabled for this Firebase project yet."
+  "auth/email-already-in-use": "There's already an account with that email. Log in instead?",
+  "auth/invalid-email": "That email address doesn't look right.",
+  "auth/weak-password": "That password is too easy to guess. Try a longer one.",
+  "auth/invalid-credential": "That email and password don't match.",
+  "auth/wrong-password": "That email and password don't match.",
+  "auth/user-not-found": "That email and password don't match.",
+  "auth/user-disabled": "This account has been closed.",
+  "auth/too-many-requests": "Too many tries. Wait a few minutes, then try again.",
+  "auth/operation-not-allowed": "Email sign-in isn't switched on for this Firebase project yet."
 };
-const authMessage = (e) => (isNetworkError(e) ? OFFLINE_MSG : AUTH_ERRORS[e.code] || "Something went wrong. Please try again.");
+const authMessage = (e) => (isNetworkError(e) ? OFFLINE_MSG : AUTH_ERRORS[e.code] || "That didn't work. Try again.");
+
+const sendReset = (email) => fb.sendPasswordResetEmail(fb.auth, email).catch((e) => { if (e.code !== "auth/user-not-found") throw e; });
+$("#auth-forgot").addEventListener("click", async (e) => {
+  const email = $("#auth-email").value.trim().toLowerCase();
+  $("#auth-error").textContent = $("#auth-info").textContent = "";
+  if (!EMAIL_RE.test(email)) {
+    $("#auth-error").textContent = "Enter your email above, then press this again.";
+    return $("#auth-email").focus();
+  }
+  e.target.disabled = true;
+  try {
+    await sendReset(email);
+    // Said either way, so this can't be used to find out who has an account.
+    $("#auth-info").textContent = `If ${email} has an account, a link to set a new password is on its way.`;
+  } catch (err) {
+    console.error(err);
+    $("#auth-error").textContent = authMessage(err);
+  } finally {
+    e.target.disabled = false;
+  }
+});
 
 $("#auth-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -338,7 +592,7 @@ $("#auth-form").addEventListener("submit", async (e) => {
 
   const email = $("#auth-email").value.trim().toLowerCase();
   const password = $("#auth-password").value;
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return err("Enter a valid email address.");
+  if (!EMAIL_RE.test(email)) return err("That email address doesn't look right.");
 
   const btn = $("#auth-submit");
   btn.disabled = true;
@@ -359,12 +613,13 @@ $("#auth-form").addEventListener("submit", async (e) => {
 async function signUp(email, password, err) {
   const displayName = $("#auth-name").value.trim();
   const username = $("#auth-username").value.trim();
-  if (!displayName) return err("Enter a display name.");
-  if (!USERNAME_RE.test(username)) return err("Usernames are 3–20 lowercase letters, numbers, or underscores.");
-  if (password.length < 8) return err("Use at least 8 characters for your password.");
+  if (!displayName) return err("Add a name people will know you by.");
+  if (!USERNAME_RE.test(username)) return err("Usernames are 3 to 20 lowercase letters, numbers or underscores.");
+  if (RESERVED_RE.test(username)) return err("That username is set aside. Try another.");
+  if (password.length < 8) return err("Make your password at least 8 characters.");
 
   const { doc, getDoc, writeBatch, serverTimestamp, db } = fb;
-  if ((await getDoc(doc(db, "usernames", username))).exists()) return err("That username is taken.");
+  if ((await getDoc(doc(db, "usernames", username))).exists()) return err("Someone already has that username.");
 
   creatingAccount = true;
   let cred;
@@ -379,10 +634,11 @@ async function signUp(email, password, err) {
     // Don't leave behind a login with no profile.
     if (cred) await cred.user.delete().catch(console.error);
     creatingAccount = false;
-    if (e.code === "permission-denied") return err("That username was just taken. Try another.");
+    if (e.code === "permission-denied") return err("Someone took that username a moment ago. Try another.");
     throw e;
   }
   creatingAccount = false;
+  fb.sendEmailVerification(cred.user).catch(console.error); // the bar at the top offers another
   await enterApp(cred.user);
 }
 
@@ -391,39 +647,203 @@ async function signUp(email, password, err) {
 // #/  #/explore  #/channels  #/c/<id>  #/u/<username>  #/settings  ...
 function currentRoute() {
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
-  const [section = "home", arg] = parts;
-  return { section, arg };
+  const [section = "home", arg, sub] = parts;
+  return { section, arg, sub };
+}
+
+// Pages anyone can read without an account. Their words are in pages.js.
+const PUBLIC_PAGES = new Set(["about", "help", "contact", "shards", "terms", "privacy", "guidelines", "cookies", "copyright"]);
+async function docPage(slug, sectionId) {
+  const { pageHTML, PAGES } = await import("./pages.js");
+  document.title = `${PAGES[slug].title} on RUNE`;
+  return {
+    html: pageHTML(slug),
+    after: () => {
+      const heading = sectionId && document.getElementById(`doc-${sectionId}`)?.querySelector("h2");
+      if (!heading) return;
+      heading.scrollIntoView({ block: "start" });
+      heading.focus({ preventScroll: true });
+    }
+  };
+}
+
+// What a signed-out visitor sees: a public page if the link is to one, or the way in.
+async function signedOut() {
+  visitor = true;
+  const { section, arg } = currentRoute();
+  const isPublic = PUBLIC_PAGES.has(section);
+  if (!isPublic && !bootFailed) return showAuth();
+  const result = isPublic ? await docPage(section, arg).catch(console.error) : null;
+  if (!visitor) return; // signed in while it loaded
+  ["#app", "#auth-screen"].forEach((sel) => $(sel).classList.add("hidden"));
+  $("#boot").classList.toggle("hidden", !!result);
+  $("#public").classList.toggle("hidden", !result);
+  if (!result) return;
+  $("#public-content").innerHTML = result.html;
+  if (!arg) window.scrollTo(0, 0);
+  result.after();
+}
+
+// The same footer everywhere; the app links are left out where they wouldn't work.
+function footerHTML(inApp) {
+  const links = (title, items) => `<nav aria-label="${title}"><h2>${title}</h2>${items.map(([path, label]) => `<a href="#/${path}">${label}</a>`).join("")}</nav>`;
+  return `<div class="footer-in">
+    <div class="footer-brand"><a href="#/" class="wordmark-link" aria-label="RUNE home"><svg class="wordmark" aria-hidden="true"><use href="#wordmark"/></svg></a><p>An independent place to post, read and wander.</p></div>
+    ${links("Platform", [["about", "About RUNE"], ...(inApp ? [["explore", "Explore"], ["channels", "Channels"]] : []), ["help", "Help and support"]])}
+    ${links("Legal", [["terms", "Terms of Service"], ["privacy", "Privacy Policy"], ["guidelines", "Community Guidelines"], ["cookies", "Cookie Policy"], ["copyright", "Copyright Policy"]])}
+    ${links("Organization", [["shards", "About SHaRDS"], ["contact", "Contact"]])}
+    <p class="footer-base"><span>© ${new Date().getFullYear()} RUNE</span><a href="#/shards">RUNE is a product of SHaRDS.</a></p>
+  </div>`;
+}
+$$("[data-footer]").forEach((el) => (el.innerHTML = footerHTML(el.dataset.footer === "app")));
+
+const scrollMemory = new Map(); // hash -> scroll position, so Back returns to the same spot
+let movingForward = false;
+history.scrollRestoration = "manual"; // pages load after navigation, so the browser's own guess comes too early
+function leavingPage() {
+  scrollMemory.set(location.hash, window.scrollY);
+  movingForward = true;
 }
 
 function go(path) {
   const target = "#" + path;
-  if (location.hash === target) renderPage();
-  else location.hash = target;
+  if (location.hash === target || (path === "/" && !location.hash)) {
+    closeOverlays();
+    renderPage();
+    window.scrollTo(0, 0);
+  } else {
+    leavingPage();
+    location.hash = target;
+  }
 }
 
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.('a[href^="#/"]');
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (a.getAttribute("href") === location.hash) return closeOverlays();
+  leavingPage();
+}, true);
+
 window.addEventListener("hashchange", () => {
-  if (!me) return;
+  if (!me) return visitor && !creatingAccount ? signedOut() : undefined;
+  const restoreTo = movingForward ? 0 : scrollMemory.get(location.hash) || 0;
+  movingForward = false;
   profileTab = "posts";
-  renderPage();
-  window.scrollTo(0, 0);
+  closeOverlays();
+  renderPage(restoreTo);
+  if (!restoreTo) window.scrollTo(0, 0);
 });
+
+// The mobile menu is the same sidebar, slid in.
+function setMenu(open) {
+  $("#app").classList.toggle("menu-open", open);
+  $("#menu-button").setAttribute("aria-expanded", String(open));
+  if (open) $("#sidebar .nav-item").focus();
+}
+function closeOverlays() {
+  setMenu(false);
+  $$("dialog[open]").forEach((d) => !d.querySelector(".busy") && d.close());
+}
+$("#menu-button").addEventListener("click", () => setMenu(true));
+$("#scrim").addEventListener("click", () => setMenu(false));
+$("#skip-link").addEventListener("click", (e) => { e.preventDefault(); $("#page-content").focus(); });
+$("#theme-toggle").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
 
 function updateMeBits() {
   $("#side-name").textContent = me.displayName;
   $("#side-handle").textContent = "@" + me.username;
-  $("#side-avatar").outerHTML = avatar(me, "sm").replace(/^<(img|span) class="/, '<$1 id="side-avatar" class="');
-  $("#top-avatar").innerHTML = avatar(me, "sm");
+  $("#side-avatar").innerHTML = avatar(me);
+  $("#menu-button").innerHTML = avatar(me);
 }
 
 function showApp() {
   $("#boot").classList.add("hidden");
   $("#auth-screen").classList.add("hidden");
+  $("#public").classList.add("hidden");
   $("#app").classList.remove("hidden");
+  $("#nav-moderation").hidden = !isModerator;
+  $$("[data-needs-media]").forEach((el) => (el.hidden = !mediaBase)); // no Clips link until there can be clips
   updateMeBits();
+  showAccountNotice();
   renderPage();
 }
 
-const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", dms: "/dms", notifications: "/notifications", settings: "/settings" };
+// A bar for the two things that stop someone taking part.
+function showAccountNotice() {
+  const el = $("#account-notice");
+  el.hidden = !suspension && isVerified();
+  if (el.hidden) return;
+  el.innerHTML = suspension
+    ? `<p><strong>Your account is suspended${suspension.until ? ` until ${toDate(suspension.until).toLocaleDateString(undefined, { day: "numeric", month: "long" })}` : ""}.</strong> You can still read.</p><a class="text-button" href="#/settings">See why</a>`
+    : `<p><strong>Confirm your email to join in.</strong> The link went to ${escapeHTML(me.email)}.</p><span><button class="text-button" data-verify="check">I've done it</button><button class="text-button" data-verify="send">Send another</button></span>`;
+}
+
+// Firebase only notices a confirmed email when asked, and the rules only when the sign-in token is renewed.
+async function checkVerified(quiet) {
+  const user = fb.auth.currentUser;
+  if (!user || user.emailVerified) return;
+  try {
+    await user.reload();
+    if (!user.emailVerified) return quiet ? undefined : toast("Not confirmed yet. Open the link in the email, then try again.");
+    await user.getIdToken(true);
+    showAccountNotice();
+    if (currentRoute().section === "settings") renderPage();
+    toast("Confirmed. You're in.");
+  } catch (e) {
+    if (!quiet) fail(e, "Couldn't check just now. Try again.");
+  }
+}
+async function sendVerification() {
+  try {
+    await fb.sendEmailVerification(fb.auth.currentUser);
+    toast(`Sent to ${me.email}`);
+  } catch (e) {
+    fail(e.code === "auth/too-many-requests" ? new Notice("One was sent a moment ago. Check your spam folder too.") : e, "The email didn't send. Try again in a minute.");
+  }
+}
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && me && checkVerified(true));
+
+function renderSideChannels() {
+  const mine = channels.filter((c) => joined.has(c.id));
+  const { section, arg } = currentRoute();
+  $("#side-channels").innerHTML = mine.length
+    ? `<h2>Your channels</h2>${mine.map((c) => {
+        const here = section === "c" && arg === c.id;
+        return `<a class="side-channel${here ? " active" : ""}" href="#/c/${c.id}" title="${escapeHTML(c.name)}"${here ? ' aria-current="page"' : ""}>${channelTile(c)}<span class="nav-text">${escapeHTML(c.name)}</span></a>`;
+      }).join("")}`
+    : "";
+}
+
+/* ─── Right rail (wide screens only) ──────────────────────────────────── */
+const railQuery = matchMedia("(min-width: 1200px)");
+const RAIL_SECTIONS = ["home", "c", "u", "p", "t", "saved", "notifications", "settings"];
+let suggestedPeople = null; // newest members, fetched once per session
+let pendingSearch = "";     // a search typed in the rail, picked up by Explore
+
+async function renderRail(section) {
+  const show = RAIL_SECTIONS.includes(section);
+  $("#layout").classList.toggle("has-rail", show);
+  if (!show || !railQuery.matches) return;
+  if (!suggestedPeople) {
+    const { collection, query, orderBy, limit, getDocs, db } = fb;
+    try {
+      const snap = await getDocs(query(collection(db, "users"), orderBy("createdAt", "desc"), limit(20)));
+      if (!me) return;
+      suggestedPeople = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      suggestedPeople.forEach((p) => p.id !== me.id && profiles.set(p.id, p));
+    } catch (e) {
+      return console.error(e);
+    }
+  }
+  const people = suggestedPeople.filter((p) => p.id !== me.id && !following.has(p.id) && !isHidden(p.id)).slice(0, 4);
+  const chans = channels.filter((c) => !joined.has(c.id)).sort((a, b) => b.members - a.members).slice(0, 4);
+  $("#rail").innerHTML = `<form class="search-field" id="rail-search" role="search">${icon("search")}<input type="search" placeholder="Look for something" aria-label="Search people, channels and recent posts"></form>
+    ${people.length ? `<section><h2>Just arrived</h2>${people.map((p) => personRow(p)).join("")}</section>` : ""}
+    ${chans.length ? `<section><h2>Channels you haven't joined</h2>${chans.map((c) => channelRow(c, "div", false)).join("")}</section>` : ""}`;
+}
+railQuery.addEventListener("change", () => me && renderRail(currentRoute().section));
+
+const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", dms: "/dms", saved: "/saved", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
 
 $$("#app [data-page]").forEach((btn) =>
   btn.addEventListener("click", (e) => {
@@ -435,50 +855,94 @@ $$("#app [data-page]").forEach((btn) =>
 
 const pageHead = (title, desc, action = "") =>
   `<div class="page-heading"><div><h1>${title}</h1>${desc ? `<p>${desc}</p>` : ""}</div>${action}</div>`;
-const empty = (title, desc) => `<div class="empty-state"><h2>${title}</h2><p>${desc}</p></div>`;
-const loading = () => `<p class="loading">Loading…</p>`;
+const empty = (title, desc, markId = "", actions = "") =>
+  `<div class="empty-state">${markId ? mark(markId) : ""}<h2>${title}</h2>${desc ? `<p>${desc}</p>` : ""}${actions ? `<div class="empty-actions">${actions}</div>` : ""}</div>`;
+const loading = () => `<p class="loading">Fetching…</p>`;
 
-async function renderPage() {
+// Placeholders shaped like the page that's on its way.
+const bone = (cls) => `<span class="bone ${cls}"></span>`;
+function skeleton(section, arg) {
+  let shape;
+  if (section === "explore") shape = `${bone("b-title")}${bone("b-field")}<div class="wall">${bone("b-tile big")}${bone("b-tile").repeat(7)}</div>`;
+  else if (section === "clips" && !arg) shape = `${bone("b-title")}<div class="clip-grid">${bone("b-clip").repeat(6)}</div>`;
+  else shape = `${section === "u" || section === "c" ? bone("b-banner") : ""}${`<div class="bone-post">${bone("b-round")}<div>${bone("b-line w30")}${bone("b-line w90")}${bone("b-line w60")}</div></div>`.repeat(5)}`;
+  return `<div class="skeleton" role="status" aria-label="Loading">${shape}</div>`;
+}
+
+let shownRoute = null;
+const renderLost = async () => empty("Nothing lives here", "The address might be wrong, or the page has moved.", "photography", `<a class="outline-button" href="#/">Back to Home</a>`);
+
+async function renderPage(restoreTo = 0) {
   const token = ++renderToken;
   stopListeners();
-  const { section, arg } = currentRoute();
+  const { section, arg, sub } = currentRoute();
   const ownProfile = section === "u" && arg === me.username;
   const navKey = section === "c" ? "channels" : section === "u" ? (ownProfile ? "profile" : "") : section === "p" ? "" : section;
-  $$(".nav-item[data-page]").forEach((b) => b.classList.toggle("active", b.dataset.page === navKey));
-  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", dms: "DMs", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings" };
-  $("#topbar-context").textContent = titles[section] || "";
-  $("#page-content").classList.toggle("wide", section === "dms");
+  $$(".nav-item[data-page], .tab-item[data-page], .sidebar-bottom [data-page]").forEach((b) => {
+    const on = b.dataset.page === navKey;
+    b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
+  renderSideChannels();
+  renderRail(section);
+  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", dms: "Messages", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
+  const channelName = section === "c" && channels.find((c) => c.id === arg)?.name;
+  document.title = `${section === "u" && arg ? "@" + arg : section === "t" && arg ? "#" + arg : channelName || titles[section] || "Nothing here"} on RUNE`;
+  $("#layout").dataset.section = PUBLIC_PAGES.has(section) ? "doc" : section;
+  $("#layout").classList.toggle("wide", section === "dms" || (section === "clips" && !!arg && !!mediaBase));
 
   // Show a loading line only if the page takes a moment.
-  const slow = setTimeout(() => { if (token === renderToken) $("#page-content").innerHTML = loading(); }, 200);
+  const slow = setTimeout(() => { if (token === renderToken) $("#page-content").innerHTML = skeleton(section, arg); }, 180);
   const pages = {
     home: renderHome, explore: renderExplore, channels: renderChannels, c: () => renderChannel(arg),
-    u: () => renderProfile(arg), p: () => renderPost(arg), live: renderLive, clips: renderClips,
-    dms: () => renderDMs(arg), notifications: renderNotifications, settings: renderSettings
+    u: () => (sub === "followers" || sub === "following" ? renderPeople(arg, sub) : renderProfile(arg)), t: () => renderTag(arg), saved: renderSaved, p: () => renderPost(arg), live: renderLive, clips: () => renderClips(arg),
+    dms: () => renderDMs(arg), notifications: renderNotifications, settings: renderSettings, moderation: () => renderModeration(arg)
   };
   // A page returns its HTML, or { html, after } when it needs to run code once shown.
   let result;
   try {
-    result = await (pages[section] || renderHome)();
+    result = await (PUBLIC_PAGES.has(section) ? docPage(section, arg) : (Object.hasOwn(pages, section) ? pages[section] : renderLost)());
   } catch (e) {
     console.error(e);
-    result = empty("Something went wrong", isNetworkError(e) ? OFFLINE_MSG : "This page couldn't be loaded. Try again.");
+    result = empty("This page didn't load", isNetworkError(e) ? OFFLINE_MSG : "Reload to have another go.");
   }
   clearTimeout(slow);
   if (token !== renderToken) return; // a newer render started while this one was loading
   const { html, after } = typeof result === "string" ? { html: result } : result;
-  $("#page-content").innerHTML = html;
+  const content = $("#page-content");
+  content.innerHTML = html;
+  // Screen readers find their way by headings, so every page has a main one.
+  if (!$("h1", content)) content.insertAdjacentHTML("afterbegin", `<h1 class="visually-hidden">${escapeHTML(document.title.replace(/ on RUNE$/, ""))}</h1>`);
+  // A short fade when the page changes, but not when the same one refreshes.
+  if (shownRoute !== location.hash) {
+    shownRoute = location.hash;
+    content.classList.remove("arriving");
+    void content.offsetWidth; // restarts the animation
+    content.classList.add("arriving");
+  }
+  if (restoreTo) window.scrollTo(0, restoreTo);
   if (after) after(token);
 }
 
 /* ─── Posts ───────────────────────────────────────────────────────────── */
-async function queryPosts(filters = [], max = FEED_LIMIT) {
-  const { collection, query, orderBy, limit, getDocs, db } = fb;
-  const snap = await getDocs(query(collection(db, "posts"), ...filters, orderBy("createdAt", "desc"), limit(max)));
+async function queryPosts(filters = [], max = FEED_LIMIT, after = null) {
+  const { collection, query, orderBy, startAfter, limit, getDocs, db } = fb;
+  const snap = await getDocs(query(collection(db, "posts"), ...filters, orderBy("createdAt", "desc"), ...(after ? [startAfter(after)] : []), limit(max)));
   return snap.docs.map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
 }
 
-// Adds "liked by me" and loads author profiles (for current names and pictures).
+// Posts by id, in the order asked for. Any that have been deleted are left out.
+async function postsById(ids) {
+  const { collection, query, where, getDocs, documentId, db } = fb;
+  const found = new Map();
+  for (let i = 0; i < ids.length; i += 30) {
+    const snap = await getDocs(query(collection(db, "posts"), where(documentId(), "in", ids.slice(i, i + 30))));
+    snap.forEach((d) => found.set(d.id, { id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
+  }
+  return ids.map((id) => found.get(id)).filter(Boolean);
+}
+
+// Adds "liked by me" and loads the posts they quote, and author profiles (for current names and pictures).
 async function decoratePosts(posts) {
   const { collection, query, where, getDocs, documentId, db } = fb;
   const liked = new Set();
@@ -487,20 +951,29 @@ async function decoratePosts(posts) {
     const likes = await getDocs(query(collection(db, "likes"), where(documentId(), "in", ids)));
     likes.forEach((l) => liked.add(l.data().postId));
   }
-  await loadProfiles(posts.map((p) => p.authorId));
+  const quotes = [...new Set(posts.map((p) => p.quoteId).filter((id) => id && !quoted.has(id)))];
+  if (quotes.length) {
+    quotes.forEach((id) => quoted.set(id, null));
+    (await postsById(quotes)).forEach((q) => quoted.set(q.id, q));
+  }
+  await loadProfiles(posts.flatMap((p) => [p.authorId, quoted.get(p.quoteId)?.authorId]));
   return posts.map((p) => ({ ...p, liked: liked.has(p.id) }));
 }
 
 // Runs one or more post queries, merges them newest first, returns null on failure.
-async function fetchPosts(filterSets = [[]], max = FEED_LIMIT) {
+// Leaves out people I've blocked or muted, unless everyone is set (their own profile).
+// If there may be more, the list has an older() that fetches the next stretch.
+async function fetchPosts(filterSets = [[]], max = FEED_LIMIT, { everyone = false, after = null } = {}) {
   try {
-    const results = await Promise.all(filterSets.map((f) => queryPosts(f, max)));
+    const results = await Promise.all(filterSets.map((f) => queryPosts(f, max, after)));
     const byId = new Map();
     results.flat().forEach((p) => byId.set(p.id, p));
-    const posts = [...byId.values()].sort((a, b) => b.created - a.created).slice(0, max);
-    return await decoratePosts(posts);
+    const all = [...byId.values()].sort((a, b) => b.created - a.created).slice(0, max);
+    const posts = await decoratePosts(all.filter((p) => everyone || !isHidden(p.authorId)));
+    posts.older = all.length === max ? () => fetchPosts(filterSets, max, { everyone, after: all.at(-1).createdAt }) : null;
+    return posts;
   } catch (e) {
-    fail(e, "Posts couldn't be loaded.");
+    fail(e, "The posts didn't load. Try again.");
     return null;
   }
 }
@@ -509,55 +982,101 @@ function authorOf(p) {
   return profiles.get(p.authorId) || { id: p.authorId, displayName: p.authorName, username: p.authorUsername };
 }
 
-const mediaSrc = (key) => (mediaBase && typeof key === "string" && MEDIA_KEY_RE.test(key) ? `${mediaBase}/${key}` : "");
-const validMedia = (p) => (Array.isArray(p.media) ? p.media.filter((m) => mediaSrc(m?.key)) : []);
+// A media item ready to show, or null if its URL isn't one of ours.
+function readMedia(m) {
+  const match = typeof m?.url === "string" && MEDIA_URL_RE.exec(m.url);
+  return match && match[2] === m.type && match[4] === m.id ? { ...m, root: match[1], path: match[3] } : null;
+}
+const validMedia = (p) => (Array.isArray(p.media) ? p.media.map(readMedia).filter(Boolean) : []);
+const photoSrc = (m, version) => `${m.root}${version}/${m.path}`;
+const posterSrc = (m) => `${m.root}${POSTER}/${m.path}.jpg`;
 const dims = (m) => (Number.isInteger(m.w) && Number.isInteger(m.h) && m.w > 0 && m.h > 0 ? `width="${m.w}" height="${m.h}"` : "");
 
 function mediaHTML(p) {
   const media = validMedia(p);
   if (!media.length) {
-    // Media exists but this copy of RUNE has no media server configured.
-    return Array.isArray(p.media) && p.media.length ? `<p class="media-missing">This post has ${p.kind === "clip" ? "a clip" : "photos"} that can't be shown right now.</p>` : "";
+    // The media is in a form this version of RUNE doesn't recognise.
+    return Array.isArray(p.media) && p.media.length ? `<p class="media-missing">This post has ${p.kind === "clip" ? "a clip" : "photos"} that won't open here.</p>` : "";
   }
   if (p.kind === "clip" || media[0].type === "video") {
     const m = media[0];
     // No autoplay and no loop: clips play when you press play, and stop at the end.
-    return `<div class="post-media clip${m.h > m.w ? " portrait" : ""}"><video src="${escapeHTML(mediaSrc(m.key))}#t=0.1" ${dims(m)} controls playsinline preload="metadata"></video></div>`;
+    return `<div class="post-media clip${m.h > m.w ? " portrait" : ""}"><video src="${escapeHTML(m.url)}" poster="${escapeHTML(posterSrc(m))}" ${dims(m)} controls playsinline preload="none"></video></div>`;
   }
   return `<div class="post-media photos n${media.length}">${media
-    .map((m) => `<a href="${escapeHTML(mediaSrc(m.key))}" target="_blank" rel="noopener"><img src="${escapeHTML(mediaSrc(m.key))}" ${dims(m)} alt="" loading="lazy" decoding="async"></a>`)
+    .map((m, i) => `<a href="${escapeHTML(m.url)}" target="_blank" rel="noopener" data-photo="${p.id}/${i}" aria-label="Open photo ${i + 1} of ${media.length}${m.alt ? ": " + escapeHTML(m.alt) : ""}"><img src="${escapeHTML(photoSrc(m, media.length === 1 ? PHOTO_LARGE : PHOTO_SMALL))}" ${dims(m)} alt="${escapeHTML(m.alt || "")}" loading="lazy" decoding="async"></a>`)
     .join("")}</div>`;
 }
 
-function postHTML(p) {
+// A long post whose first line is short is shown with that line as its title.
+function splitTitle(body) {
+  const m = body.match(/^\s*([^\n]{3,100})\n+([\s\S]+)$/);
+  return m ? { title: m[1].trim(), text: m[2].trim() } : { title: "", text: body };
+}
+const readingTime = (text) => `${Math.max(1, Math.round(text.trim().split(/\s+/).length / 220))} min read`;
+
+// Like and comment buttons show a number, or just the icon at zero.
+function setCount(btn, n, word) {
+  const count = Math.max(0, n);
+  btn.dataset.count = count;
+  btn.querySelector("span").textContent = count || "";
+  btn.setAttribute("aria-label", word === "reply" ? plural(count, word, "replies") : plural(count, word));
+}
+
+// The post inside a post. Plain text, because the whole thing is a link.
+function quoteHTML(id, link = true) {
+  if (!id) return "";
+  const q = quoted.get(id);
+  if (!q) return `<p class="quote gone">The post quoted here is gone.</p>`;
+  if (isHidden(q.authorId)) return `<p class="quote gone">This quotes someone you've hidden.</p>`;
+  const a = authorOf(q);
+  const c = channels.find((x) => x.id === q.channelId);
+  const words = q.body || (q.kind === "clip" ? "A clip" : "Photos");
+  const tag = link ? "a" : "div";
+  return `<${tag} class="quote${c ? ` dye-${c.dye}` : ""}"${link ? ` href="#/p/${q.id}"` : ""}>
+    <span class="quote-who">${avatar(a, "sm")}<strong>${escapeHTML(a.displayName)}</strong> <span>@${escapeHTML(a.username)}</span></span>
+    <span class="quote-words">${escapeHTML(words.length > 280 ? words.slice(0, 280) + "…" : words)}</span></${tag}>`;
+}
+
+const saveLabel = (on) => (on ? "Remove from saved" : "Save");
+// full: show the whole text (a post's own page). media: false when the page shows the clip itself.
+// The strip at the left is the channel: its colour, with its mark cut into it.
+function postHTML(p, { full = false, media = true } = {}) {
   postCache.set(p.id, p);
   const long = p.body.length > LONG_POST;
   const channel = channels.find((c) => c.id === p.channelId);
   const a = authorOf(p);
   const profileLink = `#/u/${encodeURIComponent(a.username)}`;
-  return `<article class="post${long ? " post-long" : ""}" data-post="${p.id}" data-author="${escapeHTML(p.authorId)}">
+  const { title, text } = long ? splitTitle(p.body) : { title: "", text: p.body };
+  const isSaved = saved.has(p.id);
+  return `<article class="post${channel ? ` dye-${channel.dye}` : ""}${long ? " post-long" : ""}${full ? " post-full" : ""}" data-post="${p.id}" data-author="${escapeHTML(p.authorId)}" tabindex="-1" aria-label="Post by ${escapeHTML(a.displayName)}">
+    ${channel ? `<a class="stave" href="#/c/${channel.id}" tabindex="-1" aria-hidden="true" title="${escapeHTML(channel.name)}">${mark(channel.id)}</a>` : `<span class="stave"></span>`}
     <a href="${profileLink}" class="avatar-link" tabindex="-1" aria-hidden="true">${avatar(a)}</a>
     <div class="post-main">
-      <div class="post-meta">
+      ${p.isPinned ? `<p class="post-note">${icon("pin")}Pinned</p>` : ""}
+      <header class="post-meta">
         <a href="${profileLink}" class="author-link"><strong>${escapeHTML(a.displayName)}</strong> <span>@${escapeHTML(a.username)}</span></a>
-        <span class="sep">·</span>
-        <a class="channel-link" href="#/c/${escapeHTML(p.channelId)}"># ${escapeHTML(channel?.name || p.channelId)}</a>
-        <span class="sep">·</span>
-        <time datetime="${p.created.toISOString()}" title="${p.created.toLocaleString()}">${timeAgo(p.created)}</time>
-      </div>
-      ${p.body ? `<div class="post-content${long ? " clamped" : ""}">${escapeHTML(p.body)}</div>` : ""}
-      ${long ? `<button class="text-button read-more" data-expand="${p.id}">Continue reading</button>` : ""}
-      ${mediaHTML(p)}
+        <a class="post-time" href="#/p/${p.id}"><time datetime="${p.created.toISOString()}" title="${p.created.toLocaleString()}">${timeAgo(p.created)}</time>${p.editedAt ? `<span class="edited" title="Edited ${toDate(p.editedAt).toLocaleString()}">edited</span>` : ""}</a>
+        ${channel ? `<a class="channel-link" href="#/c/${channel.id}">${escapeHTML(channel.name)}</a>` : ""}
+      </header>
+      ${title ? `<h2 class="post-title"><a href="#/p/${p.id}">${escapeHTML(title)}</a></h2>` : ""}
+      ${long ? `<p class="post-length">${readingTime(p.body)}</p>` : ""}
+      ${text ? `<div class="post-content${long && !full ? " clamped" : ""}">${richText(text)}</div>` : ""}
+      ${long && !full ? `<button class="text-button read-more" data-expand="${p.id}">Read the rest</button>` : ""}
+      ${media ? mediaHTML(p) : ""}
+      ${quoteHTML(p.quoteId)}
       <div class="post-actions">
-        <button class="post-action ${p.liked ? "liked" : ""}" data-like="${p.id}" aria-pressed="${p.liked}">${icon("heart")}<span>${plural(p.likeCount, "like")}</span></button>
-        <button class="post-action" data-comment-toggle="${p.id}" aria-expanded="false">${icon("reply")}<span>${plural(p.commentCount, "comment")}</span></button>
-        ${p.authorId === me.id ? `<button class="post-action post-delete" data-delete-post="${p.id}" aria-label="Delete post">${icon("trash")}<span>Delete</span></button>` : ""}
+        <button class="post-action like${p.liked ? " liked" : ""}" data-like="${p.id}" data-count="${p.likeCount}" aria-pressed="${p.liked}" aria-label="${plural(p.likeCount, "like")}" title="Like">${icon("heart")}<span>${p.likeCount || ""}</span></button>
+        <button class="post-action" data-comment-toggle="${p.id}" data-count="${p.commentCount}" aria-expanded="false" aria-label="${plural(p.commentCount, "reply", "replies")}" title="Replies">${icon("reply")}<span>${p.commentCount || ""}</span></button>
+        <button class="post-action" data-quote="${p.id}" aria-label="Quote this post" title="Quote">${icon("quote")}</button>
+        <button class="post-action save${isSaved ? " saved" : ""}" data-save="${p.id}" aria-pressed="${isSaved}" aria-label="${saveLabel(isSaved)}" title="${saveLabel(isSaved)}">${icon("saved")}</button>
+        <button class="post-action more" data-menu="post/${p.id}" aria-haspopup="menu" aria-label="More for this post" title="More">${icon("more")}</button>
       </div>
       <div class="comment-area hidden" id="comments-${p.id}">
         <div class="comment-list"></div>
         <form class="comment-form" data-comment="${p.id}">
           ${avatar(me, "sm")}
-          <input placeholder="Write a reply…" maxlength="1000" required aria-label="Write a reply">
+          <input placeholder="Say something back" maxlength="1000" required aria-label="Write a reply">
           <button class="subtle-button" type="submit">Reply</button>
         </form>
       </div>
@@ -565,45 +1084,204 @@ function postHTML(p) {
   </article>`;
 }
 
-function postList(posts, emptyTitle, emptyDesc, max = FEED_LIMIT) {
-  if (posts === null) return empty("Couldn't load posts", "Check your connection and try again.");
-  if (!posts.length) return empty(emptyTitle, emptyDesc);
-  const end = posts.length === max
-    ? `You've reached the end of the ${max} most recent posts.`
-    : "That's everything for now.";
-  return `<div class="post-list">${posts.map(postHTML).join("")}</div><p class="feed-end">${end}</p>`;
+// Draws a post again where it stands, after its words have changed.
+function redrawPost(id) {
+  $$(`article[data-post="${id}"]`).forEach((el) => {
+    const open = !el.querySelector(".comment-area").classList.contains("hidden");
+    el.outerHTML = postHTML(postCache.get(id), { full: el.classList.contains("post-full"), media: !el.closest(".clip-side") });
+    if (open) openComments(id);
+  });
 }
 
-function composerHTML(fixedChannel = null, { clipsOnly = false } = {}) {
+function postList(posts, emptyTitle, emptyDesc) {
+  if (posts === null) return empty("The posts didn't load", "Check your connection, then reload.");
+  if (!posts.length && !posts.older) return empty(emptyTitle, emptyDesc, "general");
+  return `<div class="post-list">${posts.map((p) => postHTML(p)).join("")}</div>${feedEnd(posts)}`;
+}
+// Feeds end. Until then there's a button, so going further is always a choice.
+function feedEnd(posts) {
+  if (!posts.older) return `<p class="feed-end">That's the bottom. You've seen it all.</p>`;
+  return `<div class="feed-end"><button class="outline-button" data-older="${olderPages.push(posts.older) - 1}">Older posts</button></div>`;
+}
+async function showOlder(btn) {
+  btn.disabled = true;
+  btn.textContent = "Fetching…";
+  const posts = await olderPages[btn.dataset.older]();
+  if (!btn.isConnected) return; // moved on to another page
+  if (!posts) {
+    btn.disabled = false;
+    btn.textContent = "Older posts";
+    return;
+  }
+  const end = btn.closest(".feed-end");
+  const list = end.previousElementSibling;
+  const count = list.children.length;
+  list.insertAdjacentHTML("beforeend", posts.map((p) => postHTML(p)).join(""));
+  end.outerHTML = feedEnd(posts);
+  list.children[count]?.focus({ preventScroll: true });
+}
+
+/* ─── Composer (one dialog, opened from anywhere) ─────────────────────── */
+// The button at the top of a feed that invites a post.
+const composePrompt = (text, channelId = "") =>
+  `<button class="compose-prompt" data-compose="${escapeHTML(channelId)}"><span class="stave">${icon("pen")}</span>${avatar(me)}<span>${text}</span></button>`;
+
+function discardDraft() {
   pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
   pendingMedia = [];
-  const accept = clipsOnly ? CLIP_TYPES.join(",") : ["image/jpeg", "image/png", "image/webp", ...CLIP_TYPES].join(",");
+  pendingQuote = "";
+  const dialog = $("#compose-dialog");
+  if (dialog.open) dialog.close();
+  dialog.innerHTML = "";
+}
+
+// The words of an unfinished post are kept in this browser, so a reload doesn't
+// lose them. Photos aren't. Publishing or logging out clears it.
+const DRAFT_KEY = "rune-draft";
+function keepDraft() {
+  const body = $("#post-text")?.value ?? "";
+  try {
+    if (body.trim()) localStorage.setItem(DRAFT_KEY, JSON.stringify({ uid: me.id, body, channelId: $("#post-channel").value }));
+    else localStorage.removeItem(DRAFT_KEY);
+  } catch { /* private window */ }
+}
+function keptDraft() {
+  try {
+    const d = JSON.parse(localStorage.getItem(DRAFT_KEY));
+    return d?.uid === me.id && typeof d.body === "string" ? d : null;
+  } catch { return null; }
+}
+function forgetDraft() {
+  try { localStorage.removeItem(DRAFT_KEY); } catch { /* private window */ }
+}
+
+function openComposer({ channelId = "", clipsOnly = false, quoteId = "" } = {}) {
+  const dialog = $("#compose-dialog");
+  const current = $("#composer");
+  // Closing the dialog keeps an unfinished post; opening it again brings it back.
+  const draft = current && ($("#post-text").value.trim() || pendingMedia.length);
+  if (!draft || clipsOnly !== "clipsOnly" in current.dataset) {
+    const kept = clipsOnly ? null : keptDraft();
+    discardDraft();
+    dialog.innerHTML = composerHTML({ channelId: channelId || kept?.channelId || "", clipsOnly });
+    if (kept) $("#post-text").value = kept.body;
+  }
+  if (quoteId) {
+    quoted.set(quoteId, postCache.get(quoteId));
+    pendingQuote = quoteId;
+  }
+  renderComposerQuote();
+  setMenu(false);
+  if (!dialog.open) dialog.showModal();
+  const text = $("#post-text");
+  text.focus();
+  text.setSelectionRange(text.value.length, text.value.length);
+  text.dispatchEvent(new Event("input", { bubbles: true })); // sizes the box to a draft
+}
+
+function renderComposerQuote() {
+  const box = $("#composer-quote");
+  box.hidden = !pendingQuote;
+  box.innerHTML = pendingQuote ? `${quoteHTML(pendingQuote, false)}<button type="button" class="media-remove" data-remove-quote aria-label="Remove the quoted post" title="Remove">${icon("close")}</button>` : "";
+}
+
+function composerHTML({ channelId, clipsOnly }) {
+  const accept = (clipsOnly ? CLIP_TYPES : [...PHOTO_TYPES, ...CLIP_TYPES]).join(",");
   // The attach button only exists when a media server is configured.
-  const attach = mediaBase
-    ? `<label class="attach-button" title="${clipsOnly ? "Choose a video" : "Add photos or a video"}">${icon(clipsOnly ? "clips" : "image")}<span>${clipsOnly ? "Choose video" : "Photo / video"}</span>
-        <input type="file" id="media-input" accept="${accept}" ${clipsOnly ? "" : "multiple"} hidden></label>`
+  const attach = mediaBase && mediaStatus?.uploads === "paused"
+    ? `<span class="composer-hint">Photos and clips are on hold for now. Words still work.</span>`
+    : mediaBase
+    ? `<label class="attach-button">${icon(clipsOnly ? "clips" : "image")}<span>${clipsOnly ? "Choose a video" : "Photo or video"}</span>
+        <input type="file" id="media-input" class="visually-hidden" accept="${accept}" ${clipsOnly ? "" : "multiple"}></label>`
     : "";
-  const picker = fixedChannel
-    ? `<input type="hidden" id="post-channel" value="${escapeHTML(fixedChannel.id)}"><span class="channel-pick">Posting in <strong># ${escapeHTML(fixedChannel.name)}</strong></span>`
-    : `<label class="channel-pick">Post in <select id="post-channel">${channels
-        .map((c) => `<option value="${escapeHTML(c.id)}" ${c.id === "general" ? "selected" : ""}># ${escapeHTML(c.name)}</option>`)
-        .join("")}</select></label>`;
-  const placeholder = clipsOnly ? "Say something about your clip (optional)" : fixedChannel ? "Start a conversation…" : "What's worth sharing?";
+  const selected = channelId || "general";
   return `<form class="composer" id="composer"${clipsOnly ? " data-clips-only" : ""}>
-    ${avatar(me)}
+    <header class="composer-head">
+      <h2 id="compose-title">${clipsOnly ? "New clip" : "New post"}</h2>
+      <button type="button" class="icon-button" data-close-dialog aria-label="Close" title="Close">${icon("close")}</button>
+    </header>
     <div class="composer-body">
-      <textarea id="post-text" placeholder="${placeholder}" maxlength="5000" rows="2" aria-label="Write a post"></textarea>
+      <label class="channel-pick">Post in <select id="post-channel">${channels
+        .map((c) => `<option value="${escapeHTML(c.id)}" ${c.id === selected ? "selected" : ""}>${escapeHTML(c.name)}</option>`)
+        .join("")}</select></label>
+      <textarea id="post-text" placeholder="${clipsOnly ? "Anything to say about it? (optional)" : "Put something into words"}" maxlength="5000" rows="4" aria-label="Write a post"></textarea>
       <div class="composer-media" id="composer-media" hidden></div>
+      <div class="composer-quote" id="composer-quote" hidden></div>
       <p class="composer-error" id="composer-error" role="alert"></p>
-      <div class="composer-footer">
-        ${attach}
-        ${picker}
-        <span class="composer-hint" id="char-count">Ctrl + Enter to publish</span>
-        <button class="primary" type="submit">Publish</button>
-      </div>
     </div>
+    <footer class="composer-footer">
+      ${attach}
+      <span class="composer-hint" id="char-count"></span>
+      <button class="primary" type="submit" title="Ctrl + Enter">Publish</button>
+    </footer>
   </form>`;
 }
+
+$("#compose-dialog").addEventListener("cancel", (e) => {
+  if ($("#composer")?.classList.contains("busy")) e.preventDefault(); // still uploading
+});
+
+// Clicking outside a dialog's content closes it.
+$$("dialog").forEach((d) => d.addEventListener("click", (e) => {
+  if (e.target === d && !d.querySelector(".busy")) d.close();
+}));
+
+/* ─── Photo viewer ────────────────────────────────────────────────────── */
+let viewing = null; // { photos, i }
+function openViewer(postId, i) {
+  const photos = validMedia(postCache.get(postId) || {});
+  if (!photos[i]) return false;
+  viewing = { photos, i };
+  showPhoto();
+  $("#viewer").showModal();
+  return true;
+}
+function showPhoto(step = 0) {
+  const { photos } = viewing;
+  viewing.i = (viewing.i + step + photos.length) % photos.length;
+  const m = photos[viewing.i];
+  $("#viewer").innerHTML = `<img src="${escapeHTML(m.url)}" ${dims(m)} alt="${escapeHTML(m.alt || `Photo ${viewing.i + 1} of ${photos.length}`)}">
+    <button class="icon-button viewer-close" data-close-dialog aria-label="Close" title="Close">${icon("close")}</button>
+    ${photos.length > 1 ? `<button class="icon-button viewer-prev" data-photo-step="-1" aria-label="Previous photo" title="Previous">${icon("prev")}</button>
+      <button class="icon-button viewer-next" data-photo-step="1" aria-label="Next photo" title="Next">${icon("next")}</button>
+` : ""}
+    <p class="viewer-count">${m.alt ? `<span>${escapeHTML(m.alt)}</span>` : ""}${photos.length > 1 ? `${viewing.i + 1} of ${photos.length}` : ""}</p>`;
+}
+$("#viewer").addEventListener("keydown", (e) => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!step || viewing.photos.length < 2) return;
+  showPhoto(step);
+  $(`#viewer [data-photo-step="${step}"]`).focus();
+});
+
+// Clips are shown as a still until someone opens them, so browsing costs no video data.
+const clipStill = (m) => `<img src="${escapeHTML(posterSrc(m))}" ${dims(m)} alt="" loading="lazy" decoding="async">`;
+
+// A new clip's still and MP4 version are made in the background, and Cloudinary
+// answers with an error until they're ready. Try again for a couple of minutes.
+const RETRY_AFTER = [3, 5, 8, 12, 20, 30, 45];
+document.addEventListener("error", (e) => {
+  const el = e.target;
+  if (!/^(IMG|VIDEO)$/.test(el.tagName) || !MEDIA_URL_RE.test((el.currentSrc || el.src).split("?")[0])) return;
+  const isVideo = el.tagName === "VIDEO";
+  const tries = Number(el.dataset.tries || 0);
+  const note = isVideo && (el.parentElement.querySelector(".clip-wait") || el.insertAdjacentElement("afterend", Object.assign(document.createElement("p"), { className: "clip-wait" })));
+  if (tries >= RETRY_AFTER.length) {
+    if (note) note.textContent = "This clip won't play right now. Try again later.";
+    return;
+  }
+  el.dataset.tries = tries + 1;
+  if (note) note.textContent = "Getting this clip ready. It won't be long.";
+  setTimeout(() => {
+    if (!el.isConnected) return;
+    const base = el.src.split("?")[0];
+    el.src = `${base}?retry=${tries + 1}`; // a new address, in case the error was cached
+    if (isVideo) el.play().catch(() => {});
+  }, RETRY_AFTER[tries] * 1000);
+}, true);
+document.addEventListener("loadeddata", (e) => {
+  if (e.target.tagName === "VIDEO") e.target.parentElement?.querySelector(".clip-wait")?.remove();
+}, true);
 
 /* ─── Photos and clips ────────────────────────────────────────────────── */
 function composerError(msg = "") {
@@ -611,34 +1289,41 @@ function composerError(msg = "") {
   if (el) el.textContent = msg;
 }
 
-// Shrinks a photo to at most PHOTO_EDGE px and re-encodes it as JPEG. This
-// also drops the photo's hidden metadata (camera details and GPS location).
+// Shrinks a photo to at most PHOTO_EDGE px and saves it again in its own
+// format (JPEG if that's too big, or the browser can't write it). This also
+// drops the photo's hidden metadata (camera details and GPS location).
 async function resizePhoto(file) {
-  if (file.size > PHOTO_INPUT_MAX) throw new Error("That photo is too large (limit 30 MB).");
+  if (file.size > PHOTO_INPUT_MAX) throw new Error("That photo is over 30 MB. Try a smaller one.");
   let source;
   try {
     source = await createImageBitmap(file, { imageOrientation: "from-image" });
   } catch {
-    throw new Error("That photo couldn't be read. Try a JPEG or PNG.");
+    throw new Error("That photo won't open. Try a JPEG or PNG.");
   }
   const scale = Math.min(1, PHOTO_EDGE / Math.max(source.width, source.height));
   const w = Math.round(source.width * scale), h = Math.round(source.height * scale);
-  const canvas = document.createElement("canvas");
-  canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#fff"; // transparent PNGs get a white background
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(source, 0, 0, w, h);
+  const draw = (background) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (background) { ctx.fillStyle = background; ctx.fillRect(0, 0, w, h); }
+    ctx.drawImage(source, 0, 0, w, h);
+    return canvas;
+  };
+  const save = (canvas, type) => new Promise((done) => canvas.toBlob(done, type, 0.86));
+  let blob = null;
+  if (file.type !== "image/jpeg" && PHOTO_TYPES.includes(file.type)) blob = await save(draw(), file.type);
+  if (!blob || blob.type !== file.type || blob.size > PHOTO_MAX_BYTES) blob = await save(draw("#fff"), "image/jpeg"); // JPEG has no transparency
   source.close?.();
-  const blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.86));
-  if (!blob) throw new Error("That photo couldn't be processed.");
-  return { blob, type: "image/jpeg", kind: "image", w, h, url: URL.createObjectURL(blob) };
+  if (!blob) throw new Error("That photo couldn't be prepared. Try another.");
+  if (blob.size > PHOTO_MAX_BYTES) throw new Error("That photo is still too big after shrinking it. Try another.");
+  return { blob, type: blob.type, kind: "image", w, h, url: URL.createObjectURL(blob) };
 }
 
 // Checks a video's length and that this browser can play it.
 function readVideo(file) {
-  if (!CLIP_TYPES.includes(file.type)) return Promise.reject(new Error("Clips can be MP4, MOV or WebM videos."));
-  if (file.size > CLIP_MAX_BYTES) return Promise.reject(new Error("That video is too large (limit 50 MB)."));
+  if (!CLIP_TYPES.includes(file.type)) return Promise.reject(new Error("Clips need to be MP4, MOV or WebM."));
+  if (file.size > CLIP_MAX_BYTES) return Promise.reject(new Error("That video is over 50 MB. Trim it, or export it smaller."));
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const v = document.createElement("video");
@@ -654,19 +1339,19 @@ function readVideo(file) {
       }
       if (!v.videoWidth || !isFinite(v.duration)) {
         URL.revokeObjectURL(url);
-        return reject(new Error("That video can't be played in browsers. Try exporting it as MP4."));
+        return reject(new Error("Browsers can't play that video. Try exporting it as MP4."));
       }
       if (v.duration > CLIP_MAX_SECONDS + 0.5) {
         URL.revokeObjectURL(url);
-        return reject(new Error(`Clips can be up to ${CLIP_MAX_SECONDS} seconds long. This one is ${Math.round(v.duration)} seconds.`));
+        return reject(new Error(`Clips stop at ${CLIP_MAX_SECONDS} seconds. This one runs to ${Math.round(v.duration)}.`));
       }
       resolve({ blob: file, type: file.type, kind: "video", w: v.videoWidth, h: v.videoHeight, url });
     };
     v.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error("That video can't be played in browsers. Try exporting it as MP4."));
+      reject(new Error("Browsers can't play that video. Try exporting it as MP4."));
     };
-    setTimeout(() => reject(new Error("That video took too long to read. Try exporting it as MP4.")), 15000);
+    setTimeout(() => reject(new Error("That video is taking too long to open. Try exporting it as MP4.")), 15000);
     v.src = url;
   });
 }
@@ -678,7 +1363,7 @@ async function addMedia(files) {
   const photos = files.filter((f) => f.type.startsWith("image/"));
   try {
     if (videos.length) {
-      if (videos.length > 1 || photos.length) throw new Error("A post can have up to 4 photos or one video, not both.");
+      if (videos.length > 1 || photos.length) throw new Error("A post holds up to four photos or one video, not both.");
       const v = await readVideo(videos[0]);
       pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
       pendingMedia = [v];
@@ -688,10 +1373,10 @@ async function addMedia(files) {
         pendingMedia = [];
       }
       const room = MAX_PHOTOS - pendingMedia.length;
-      if (photos.length > room) throw new Error(`A post can have up to ${MAX_PHOTOS} photos.`);
+      if (photos.length > room) throw new Error(`${MAX_PHOTOS} photos is the most a post can hold.`);
       for (const f of photos) pendingMedia.push(await resizePhoto(f));
     } else if (files.length) {
-      throw new Error(clipsOnly ? "Choose a video for your clip." : "That file type isn't supported.");
+      throw new Error(clipsOnly ? "Choose a video first." : "RUNE can't take that kind of file.");
     }
   } catch (err) {
     composerError(err.message);
@@ -707,15 +1392,23 @@ function renderComposerMedia() {
   box.innerHTML = pendingMedia
     .map((m, i) => `<div class="media-thumb">
       ${m.kind === "video" ? `<video src="${m.url}" muted playsinline preload="metadata"></video>` : `<img src="${m.url}" alt="">`}
-      <button type="button" class="media-remove" data-remove-media="${i}" aria-label="Remove">${icon("close")}</button>
+      <button type="button" class="media-remove" data-remove-media="${i}" aria-label="Remove" title="Remove">${icon("close")}</button>
+      ${m.kind === "video" ? "" : `<input class="alt-input" data-alt="${i}" maxlength="500" value="${escapeHTML(m.alt || "")}" placeholder="Describe it" aria-label="Describe photo ${i + 1} for people who can't see it">`}
     </div>`)
     .join("");
 }
 
-// Uploads one file to the media Worker and returns its storage key.
-async function uploadFile(item, onProgress) {
+// Talks to the media Worker as the signed-in person.
+async function mediaFetch(path, method) {
+  const token = await fb.auth.currentUser.getIdToken();
+  return fetch(`${mediaBase}${path}`, { method, headers: { Authorization: `Bearer ${token}` } });
+}
+
+// Sends one file to the media Worker and returns { id, url, type, w, h }.
+async function sendFile(item, onProgress) {
   const token = await fb.auth.currentUser.getIdToken();
   return new Promise((resolve, reject) => {
+    const failed = (message, retry) => reject(Object.assign(new Error(message), { retry }));
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", `${mediaBase}/upload`);
     xhr.setRequestHeader("Authorization", `Bearer ${token}`);
@@ -724,24 +1417,87 @@ async function uploadFile(item, onProgress) {
     xhr.onload = () => {
       let data = {};
       try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
-      if (xhr.status === 201 && data.key && MEDIA_KEY_RE.test(data.key)) resolve(data.key);
-      else reject(new Error(data.error || "The upload failed. Please try again."));
+      const media = { id: data.id, url: data.url, type: item.kind, w: item.w, h: item.h };
+      if (xhr.status === 201 && readMedia(media)) resolve(media);
+      else failed(data.error || "The upload didn't finish. Try again.", data.retry ?? xhr.status >= 500);
     };
-    xhr.onerror = () => reject(new Error("Can't reach the media server. Check your connection and try again."));
+    xhr.onerror = () => failed("The upload didn't get through. Check your connection and try again.", true);
     xhr.send(item.blob);
   });
 }
 
-// Best effort: files left behind only cost storage, never show up anywhere.
-async function deleteMedia(keys) {
-  if (!mediaBase || !keys.length) return;
+// One quiet second try, for a dropped connection or a hiccup on the server.
+async function uploadFile(item, onProgress) {
   try {
-    const token = await fb.auth.currentUser.getIdToken();
-    await Promise.all(keys.filter((k) => MEDIA_KEY_RE.test(k)).map((k) =>
-      fetch(`${mediaBase}/${k}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } })));
+    return await sendFile(item, onProgress);
   } catch (e) {
-    console.warn("Couldn't delete media", e);
+    if (!e.retry) throw e;
+    await new Promise((r) => setTimeout(r, 1500));
+    onProgress(0);
+    return sendFile(item, onProgress);
   }
+}
+
+// Best effort: the Worker refuses if a post still uses the file, and anything
+// missed here is picked up by the next clean-up.
+async function deleteMedia(media) {
+  if (!mediaBase || !media.length) return;
+  const results = await Promise.allSettled(media.map((m) => mediaFetch(`/media/${m.type}/${m.id}`, "DELETE")));
+  results.forEach((res) => (res.reason || !res.value.ok) && console.warn("Couldn't delete media", res.reason || res.value.status));
+}
+
+// After signing in: are uploads open, and is there anything to tidy up?
+async function startMedia() {
+  if (!mediaBase) return;
+  const uid = me.id;
+  try {
+    const res = await mediaFetch("/status", "GET");
+    if (res.ok && me?.id === uid) {
+      mediaStatus = await res.json();
+      showUsageNotice();
+      const panel = $("#usage-panel");
+      if (panel) panel.innerHTML = usagePanelHTML();
+    }
+  } catch (e) {
+    console.warn("Couldn't check the media server", e);
+  }
+  // Once a day, have the Worker delete this person's abandoned uploads.
+  const key = `rune-cleanup-${uid}`;
+  try {
+    if (Date.now() - Number(localStorage.getItem(key) || 0) < 24 * 60 * 60 * 1000) return;
+    if (me?.id === uid && (await mediaFetch("/cleanup", "POST")).ok) localStorage.setItem(key, Date.now());
+  } catch (e) {
+    console.warn("Couldn't tidy up uploads", e);
+  }
+}
+
+// Credit usage, for the people listed in the Worker's ADMIN_UIDS.
+function showUsageNotice() {
+  const usage = mediaStatus?.usage;
+  const el = $("#usage-notice");
+  el.hidden = !usage || usage.level === "ok";
+  if (el.hidden) return;
+  el.innerHTML = `<p><strong>${usage.percent}% of the Cloudinary allowance is used.</strong> ${usage.level === "paused"
+    ? "Uploads are on hold until that drops."
+    : `Uploads stop at ${usage.pauseAt}%.`}</p><a class="text-button" href="#/settings">See usage</a>`;
+}
+
+function usagePanelHTML() {
+  const u = mediaStatus?.usage;
+  if (!u) return "";
+  const n = (x) => (x == null ? "?" : Math.round(x * 100) / 100);
+  return `<section class="settings-section">
+    <h2>Media storage</h2>
+    <p>${n(u.credits.used)} of ${n(u.credits.limit)} Cloudinary credits used in the last 30 days (${u.percent}%).</p>
+    <div class="meter ${u.level}" role="meter" aria-label="Credits used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, u.percent)}"><span style="width:${Math.min(100, u.percent)}%"></span></div>
+    <dl class="settings-list">
+      <dt>Storage</dt><dd>${plural(n(u.parts.storage), "credit")}</dd>
+      <dt>Views</dt><dd>${plural(n(u.parts.views), "credit")}</dd>
+      <dt>Conversions</dt><dd>${plural(n(u.parts.conversions), "credit")}</dd>
+      ${u.plan ? `<dt>Plan</dt><dd>${escapeHTML(u.plan)}</dd>` : ""}
+    </dl>
+    <p class="field-hint">There's a warning at ${u.warnAt}%, and uploads stop at ${u.pauseAt}%. RUNE never changes the plan or buys credits. Only admins see this.</p>
+  </section>`;
 }
 
 // Only one video plays at a time.
@@ -764,45 +1520,169 @@ async function renderHome() {
     posts = await fetchPosts(sets);
   }
 
-  return `${pageHead("Home", "")}
-  ${composerHTML()}
-  <div class="feed-tabs" role="tablist">
-    <button class="feed-tab ${!isFollowing ? "active" : ""}" data-feed="for-you" role="tab" aria-selected="${!isFollowing}">For You</button>
+  return { after: (token) => !isFollowing && watchForNew(posts, token), html: `<h1 class="visually-hidden">Home</h1>
+  <div class="feed-tabs sticky" role="tablist">
+    <button class="feed-tab ${!isFollowing ? "active" : ""}" data-feed="for-you" role="tab" aria-selected="${!isFollowing}">For you</button>
     <button class="feed-tab ${isFollowing ? "active" : ""}" data-feed="following" role="tab" aria-selected="${isFollowing}">Following</button>
   </div>
-  ${isFollowing ? `<p class="feed-note">Posts from people you follow and channels you've joined.</p>` : ""}
+  <button class="new-posts" id="new-posts" data-refresh hidden></button>
+  ${composePrompt("Put something into words")}
+  ${!isFollowing && nothingFollowed ? startHereHTML() : ""}
   ${isFollowing && nothingFollowed
-    ? empty("Nothing to follow yet", `Follow people or join channels and their posts will show up here.<br><a class="text-button" href="#/explore">Find people</a> · <a class="text-button" href="#/channels">Browse channels</a>`)
-    : postList(posts, "Nothing here yet", isFollowing ? "The people and channels you follow haven't posted yet." : "Be the first to post something.")}`;
+    ? empty("This feed is yours to fill", "Follow people or join channels, and what they post gathers here.", "general",
+        `<a class="outline-button" href="#/explore">Look around</a><a class="outline-button" href="#/channels">See the channels</a>`)
+    : postList(posts, "Nothing has surfaced here yet", isFollowing ? "The people and channels you follow have been quiet." : "Somebody has to go first.")}` };
 }
+
+// Says when something new has been posted. It never moves the page by itself.
+function watchForNew(posts, token) {
+  if (!posts?.length) return;
+  const { collection, query, where, orderBy, limit, onSnapshot, db } = fb;
+  pageUnsubs.push(onSnapshot(
+    query(collection(db, "posts"), where("createdAt", ">", posts[0].createdAt), orderBy("createdAt", "desc"), limit(20)),
+    (snap) => {
+      const btn = $("#new-posts");
+      if (token !== renderToken || !btn) return;
+      const n = snap.docs.filter((d) => d.data().authorId !== me.id && !isHidden(d.data().authorId)).length;
+      btn.hidden = !n;
+      btn.textContent = `${n === 20 ? "20 or more" : n} new ${n === 1 ? "post" : "posts"}`;
+    },
+    (e) => console.error(e)
+  ));
+}
+
+// For someone who hasn't joined or followed anything: a first step.
+const startHereHTML = () => `<section class="start-here"><h2>Pick a channel or two</h2><p>Their posts gather in your Following feed. Leave whenever you like.</p>
+  <div class="start-tiles">${channels.map((c) => `<button class="start-tile" data-join="${c.id}" aria-pressed="false">${channelTile(c)}<span>${escapeHTML(c.name)}</span></button>`).join("")}</div></section>`;
 
 /* ─── Explore ─────────────────────────────────────────────────────────── */
 let exploreCache = null; // recent posts that Explore search filters through
+
+let wallFilter = "all";
+const WALL_LIMIT = 30;
 
 async function renderExplore() {
   const { collection, query, orderBy, limit, getDocs, db } = fb;
   const [posts, newest] = await Promise.all([
     fetchPosts([[]], SEARCH_WINDOW),
-    getDocs(query(collection(db, "users"), orderBy("createdAt", "desc"), limit(9)))
+    getDocs(query(collection(db, "users"), orderBy("createdAt", "desc"), limit(7)))
   ]);
   exploreCache = posts;
-  const people = newest.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => p.id !== me.id).slice(0, 8);
+  wallFilter = "all";
+  const people = newest.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => p.id !== me.id && !isHidden(p.id)).slice(0, 6);
   people.forEach((p) => profiles.set(p.id, p));
+  const search = pendingSearch;
+  pendingSearch = "";
 
-  return `${pageHead("Explore", "Follow a curiosity. Find a new corner.")}
-  <input class="search-input" id="explore-search" type="search" placeholder="Search people, channels, and recent posts…" aria-label="Search people, channels, and recent posts">
-  <section class="explore-section">
-    <h2 class="section-title" id="people-title">New on RUNE</h2>
-    <div class="people-grid" id="explore-people">${people.length ? people.map(personCard).join("") : `<p class="no-results">No one else has joined yet.</p>`}</div>
-  </section>
-  <section class="explore-section">
-    <h2 class="section-title">Channels</h2>
-    <div class="channel-grid" id="explore-channels">${channels.map(channelCard).join("")}</div>
-  </section>
-  <section class="explore-section">
-    <h2 class="section-title">Recent posts</h2>
-    <div id="explore-posts">${postList(posts?.slice(0, FEED_LIMIT) ?? null, "No posts yet", "Nothing has been posted on RUNE yet.")}</div>
-  </section>`;
+  return {
+    html: `${pageHead("Explore", "See what's circulating.")}
+    <label class="search-field">${icon("search")}<input id="explore-search" type="search" value="${escapeHTML(search)}" placeholder="A name, a channel, a half-remembered phrase" aria-label="Search people, channels and recent posts"></label>
+    <div id="explore-default">
+      <nav class="channel-strip" aria-label="Channels">${channels.map((c) => `<a href="#/c/${c.id}">${channelTile(c)}<span>${escapeHTML(c.name)}</span></a>`).join("")}</nav>
+      ${tagStrip(posts || [])}
+      <div id="wall-box">${wallHTML()}</div>
+      ${people.length ? `<section class="explore-section"><h2 class="section-title">Just arrived</h2><div class="people-grid">${people.map((p) => personRow(p, true)).join("")}</div></section>` : ""}
+    </div>
+    <div id="explore-results" hidden></div>`,
+    after: () => { if (search) runExploreSearch(search); }
+  };
+}
+
+// The #tags in the newest posts, most used first. A count, not a ranking of people.
+function tagStrip(posts) {
+  const counts = new Map();
+  posts.forEach((p) => (p.tags || []).forEach((t) => counts.set(t, (counts.get(t) || 0) + 1)));
+  const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 12);
+  return top.length ? `<nav class="tag-strip" aria-label="Tags in use lately">${top.map(([t]) => `<a class="chip" href="#/t/${encodeURIComponent(t)}">#${escapeHTML(t)}</a>`).join("")}</nav>` : "";
+}
+
+async function renderTag(raw) {
+  const tag = (raw || "").toLowerCase();
+  if (!tag) return renderLost();
+  const posts = await fetchPosts([[fb.where("tags", "array-contains", tag)]]);
+  return `${pageHead(`#${escapeHTML(tag)}`, "Every post that uses this tag, newest first.")}
+    ${postList(posts, "Nothing under this tag", `Put #${escapeHTML(tag)} in a post and it turns up here.`)}`;
+}
+
+/* ─── Saved posts ─────────────────────────────────────────────────────── */
+async function renderSaved() {
+  const ids = [...saved].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+  return `${pageHead("Saved", "Posts you've kept, last saved first. Only you can see this.")}
+    ${postList(await savedPosts(ids), "Nothing saved yet", "The bookmark under a post keeps it here.")}`;
+}
+async function savedPosts(ids) {
+  try {
+    const now = ids.slice(0, FEED_LIMIT), rest = ids.slice(FEED_LIMIT);
+    const found = await postsById(now);
+    const have = new Set(found.map((p) => p.id));
+    // Forget saves whose post has been deleted.
+    now.filter((id) => !have.has(id)).forEach((id) => {
+      saved.delete(id);
+      fb.deleteDoc(fb.doc(fb.db, "bookmarks", `${me.id}_${id}`)).catch(console.error);
+    });
+    const posts = await decoratePosts(found.filter((p) => !blocked.has(p.authorId)));
+    posts.older = rest.length ? () => savedPosts(rest) : null;
+    return posts;
+  } catch (e) {
+    fail(e, "The posts didn't load. Try again.");
+    return null;
+  }
+}
+async function toggleSave(btn) {
+  const { doc, setDoc, deleteDoc, serverTimestamp, db } = fb;
+  const postId = btn.dataset.save;
+  const was = saved.has(postId);
+  const ref = doc(db, "bookmarks", `${me.id}_${postId}`);
+  btn.disabled = true;
+  try {
+    if (was) await deleteDoc(ref);
+    else await setDoc(ref, { uid: me.id, postId, createdAt: serverTimestamp() });
+    if (was) saved.delete(postId); else saved.set(postId, new Date());
+    $$(`[data-save="${postId}"]`).forEach((b) => {
+      b.classList.toggle("saved", !was);
+      b.setAttribute("aria-pressed", String(!was));
+      b.setAttribute("aria-label", saveLabel(!was));
+      b.title = saveLabel(!was);
+    });
+    toast(was ? "Removed from saved" : "Saved");
+  } catch (e) {
+    fail(e, "That didn't go through. Try again.");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+const postKind = (p) => (!validMedia(p).length ? "writing" : p.kind === "clip" ? "clips" : "photos");
+
+// The wall: recent posts as a mosaic. Photos and clips show themselves;
+// writing is set on its channel's colour.
+function wallHTML() {
+  if (exploreCache === null) return empty("The posts didn't load", "Check your connection, then reload.");
+  if (!exploreCache.length) return empty("Nothing has surfaced here yet", "When people post, it turns up here.", "general");
+  const kinds = { photos: "Photos", clips: "Clips", writing: "Writing" };
+  const present = Object.keys(kinds).filter((k) => exploreCache.some((p) => postKind(p) === k));
+  const shown = exploreCache.filter((p) => wallFilter === "all" || postKind(p) === wallFilter).slice(0, WALL_LIMIT);
+  const chips = present.length < 2 ? "" : `<div class="chips" role="group" aria-label="Show">${["all", ...present]
+    .map((k) => `<button class="chip${wallFilter === k ? " active" : ""}" data-wall="${k}" aria-pressed="${wallFilter === k}">${kinds[k] || "Everything"}</button>`).join("")}</div>`;
+  let visuals = 0;
+  const tiles = shown.map((p, i) => {
+    postCache.set(p.id, p);
+    const kind = postKind(p);
+    const name = escapeHTML(authorOf(p).displayName);
+    const foot = `<span class="wall-foot"><span>${name}</span>${p.likeCount ? `<span class="wall-likes">${icon("heart")}${p.likeCount}</span>` : ""}</span>`;
+    if (kind === "writing") {
+      const c = channels.find((x) => x.id === p.channelId) || channels[0];
+      const { title, text } = p.body.length > LONG_POST ? splitTitle(p.body) : { title: "", text: p.body };
+      const words = title || text || (p.kind === "clip" ? "A clip" : "Photos");
+      return `<a class="wall-tile words dye-${c.dye}${words.length > 110 ? " wide" : ""}${title ? " titled" : ""}" href="#/p/${p.id}">${mark(c.id)}<span class="wall-words">${escapeHTML(words.slice(0, 260))}</span>${foot}</a>`;
+    }
+    const media = validMedia(p)[0];
+    const big = visuals++ % 5 === 0 && (i === 0 || i < shown.length - 4); // a big tile near the end would leave a hole
+    const clip = kind === "clips";
+    return `<a class="wall-tile media${big ? " big" : ""}" href="#/${clip ? "clips" : "p"}/${p.id}" aria-label="${p.body ? escapeHTML(p.body.slice(0, 120)) : clip ? "Clip" : "Photo"}, by ${name}">
+      ${clip ? `${clipStill(media)}<span class="play-mark">${icon("play")}</span>` : `<img src="${escapeHTML(photoSrc(media, big ? PHOTO_LARGE : PHOTO_SMALL))}" ${dims(media)} alt="" loading="lazy" decoding="async">`}${foot}</a>`;
+  });
+  return `${chips}<div class="wall">${tiles.join("")}</div>`;
 }
 
 function followButton(person) {
@@ -811,106 +1691,184 @@ function followButton(person) {
   return `<button class="outline-button follow-button ${on ? "is-joined" : ""}" data-follow="${person.id}" aria-pressed="${on}">${on ? "Following" : "Follow"}</button>`;
 }
 
-function personCard(p) {
-  return `<article class="person-card">
-    <a href="#/u/${encodeURIComponent(p.username)}" class="person-link">
-      ${avatar(p, "lg")}
-      <strong>${escapeHTML(p.displayName)}</strong>
-      <span>@${escapeHTML(p.username)}</span>
-    </a>
-    ${p.bio ? `<p>${escapeHTML(p.bio.length > 90 ? p.bio.slice(0, 90) + "…" : p.bio)}</p>` : ""}
-    ${followButton(p)}
-  </article>`;
+function personRow(p, withBio = false, extra = "") {
+  return `<div class="person-row">
+    <a href="#/u/${encodeURIComponent(p.username)}" class="person-link">${avatar(p)}<span><strong>${escapeHTML(p.displayName)}</strong><small>@${escapeHTML(p.username)}</small></span></a>
+    <span class="person-actions">${extra}${followButton(p)}</span>
+    ${withBio && p.bio ? `<p>${escapeHTML(p.bio.length > 90 ? p.bio.slice(0, 90) + "…" : p.bio)}</p>` : ""}
+  </div>`;
 }
 
-function channelCard(c) {
-  const isJoined = joined.has(c.id);
-  return `<article class="channel-card">
-    <a class="channel-name" href="#/c/${escapeHTML(c.id)}"><span class="hash">#</span>${escapeHTML(c.name)}</a>
-    <p>${escapeHTML(c.description)}</p>
-    <div class="channel-bottom"><span>${plural(c.members, "member")}</span>
-      <button class="outline-button ${isJoined ? "is-joined" : ""}" data-join="${escapeHTML(c.id)}">${isJoined ? "Joined" : "Join"}</button></div>
-  </article>`;
-}
-
-let peopleSearchToken = 0;
+let searchToken = 0;
 async function runExploreSearch(q) {
-  const target = $("#explore-posts");
-  if (!target || exploreCache === null) return;
-  const ql = q.toLowerCase();
-
-  const chans = channels.filter((c) => (c.name + " " + c.description).toLowerCase().includes(ql));
-  $("#explore-channels").innerHTML = chans.length ? chans.map(channelCard).join("") : `<p class="no-results">No channels match.</p>`;
-
-  if (!q) target.innerHTML = postList(exploreCache.slice(0, FEED_LIMIT), "No posts yet", "Nothing has been posted on RUNE yet.");
-  else {
-    const hits = exploreCache.filter((p) => {
-      const a = authorOf(p);
-      return (p.body + " " + a.displayName + " " + a.username).toLowerCase().includes(ql);
-    });
-    target.innerHTML = hits.length
-      ? `<p class="feed-note">Searching the ${SEARCH_WINDOW} most recent posts.</p><div class="post-list">${hits.map(postHTML).join("")}</div>`
-      : empty("No posts found", `Nothing in the ${SEARCH_WINDOW} most recent posts matches “${escapeHTML(q)}”.`);
-  }
-
-  // People: usernames starting with the search text.
-  const token = ++peopleSearchToken;
-  const handle = ql.replace(/^@/, "").replace(/[^a-z0-9_]/g, "");
-  if (!q) return renderPage(); // back to "New on RUNE"
-  $("#people-title").textContent = "People";
-  if (!handle) {
-    $("#explore-people").innerHTML = `<p class="no-results">Search people by username.</p>`;
+  const target = $("#explore-results");
+  if (!target) return;
+  const token = ++searchToken;
+  if (!q) {
+    target.hidden = true;
+    target.innerHTML = "";
+    $("#explore-default").hidden = false;
     return;
   }
-  try {
-    const { collection, query, orderBy, startAt, endAt, limit, getDocs, db } = fb;
-    const snap = await getDocs(query(collection(db, "users"), orderBy("username"), startAt(handle), endAt(handle + ""), limit(8)));
-    if (token !== peopleSearchToken) return;
-    const people = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    people.forEach((p) => profiles.set(p.id, p));
-    $("#explore-people").innerHTML = people.length ? people.map(personCard).join("") : `<p class="no-results">No usernames start with “${escapeHTML(handle)}”.</p>`;
-  } catch (e) {
-    console.error(e);
+  const ql = q.toLowerCase();
+  const chans = channels.filter((c) => (c.name + " " + c.description).toLowerCase().includes(ql));
+  const hits = (exploreCache || []).filter((p) => {
+    const a = authorOf(p);
+    return (p.body + " " + a.displayName + " " + a.username).toLowerCase().includes(ql);
+  });
+
+  // People: usernames starting with the search text.
+  const handle = ql.replace(/^@/, "").replace(/[^a-z0-9_]/g, "");
+  let people = [];
+  if (handle) {
+    try {
+      const { collection, query, orderBy, startAt, endAt, limit, getDocs, db } = fb;
+      const snap = await getDocs(query(collection(db, "users"), orderBy("username"), startAt(handle), endAt(handle + "\uf8ff"), limit(8)));
+      people = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => !blocked.has(p.id));
+    } catch (e) {
+      console.error(e);
+    }
   }
+  if (token !== searchToken || !target.isConnected) return; // a newer search replaced this one
+  people.forEach((p) => p.id !== me.id && profiles.set(p.id, p));
+  const tag = /^#?([\p{L}\p{N}_]{2,30})$/u.exec(q)?.[1].toLowerCase();
+  const tagLink = tag ? `<p class="tag-jump"><a class="text-button" href="#/t/${encodeURIComponent(tag)}">See every post tagged #${escapeHTML(tag)}</a></p>` : "";
+  const section = (title, body) => `<section class="explore-section"><h2 class="section-title">${title}</h2>${body}</section>`;
+  target.innerHTML = !people.length && !chans.length && !hits.length
+    ? empty(`No sign of “${escapeHTML(q)}”`, `Search looks through usernames, channels and the last ${SEARCH_WINDOW} posts. Tags reach further back.`, "photography", tagLink)
+    : `${tagLink}${people.length ? section("People", `<div class="people-grid">${people.map((p) => personRow(p, true)).join("")}</div>`) : ""}
+       ${chans.length ? section("Channels", `<ul class="channel-list">${chans.map((c) => channelRow(c)).join("")}</ul>`) : ""}
+       ${hits.length ? section("Recent posts", `<div class="post-list">${hits.map((p) => postHTML(p)).join("")}</div>`) : ""}`;
+  $("#explore-default").hidden = true;
+  target.hidden = false;
 }
 
 /* ─── Channels ────────────────────────────────────────────────────────── */
-function channelRow(c) {
-  const isJoined = joined.has(c.id);
-  return `<li class="channel-row">
-    <a class="channel-name" href="#/c/${escapeHTML(c.id)}"><span class="hash">#</span>${escapeHTML(c.name)}</a>
+function joinButton(c) {
+  const on = joined.has(c.id);
+  return `<button class="outline-button join-button ${on ? "is-joined" : ""}" data-join="${escapeHTML(c.id)}" aria-pressed="${on}" aria-label="${on ? "Leave" : "Join"} ${escapeHTML(c.name)}">${on ? "Joined" : "Join"}</button>`;
+}
+const memberCount = (c) => `<span data-members="${c.id}">${plural(c.members, "member")}</span>`;
+
+function channelRow(c, tag = "li", withDescription = true) {
+  return `<${tag} class="channel-row">
+    <a class="channel-row-link" href="#/c/${escapeHTML(c.id)}">${channelTile(c)}<span><strong>${escapeHTML(c.name)}</strong><small>${memberCount(c)}</small></span></a>
+    ${joinButton(c)}
+    ${withDescription ? `<p>${escapeHTML(c.description)}</p>` : ""}
+  </${tag}>`;
+}
+
+function channelBlock(c) {
+  return `<article class="channel-block dye-${c.dye}">
+    ${mark(c.id)}
+    <h2><a href="#/c/${escapeHTML(c.id)}">${escapeHTML(c.name)}</a></h2>
     <p>${escapeHTML(c.description)}</p>
-    <span class="channel-count">${plural(c.members, "member")}</span>
-    <button class="outline-button ${isJoined ? "is-joined" : ""}" data-join="${escapeHTML(c.id)}">${isJoined ? "Joined" : "Join"}</button>
-  </li>`;
+    <footer>${memberCount(c)}${joinButton(c)}</footer>
+  </article>`;
 }
 
 async function renderChannels() {
-  return `${pageHead("Channels", "Communities built around the things people care about.")}
-  <input class="search-input" id="channel-search" type="search" placeholder="Find a channel…" aria-label="Find a channel">
-  <ul class="channel-list" id="channel-list">${channels.map(channelRow).join("")}</ul>`;
+  return `${pageHead("Channels", "Every post lives in one of these. Join the ones you'd walk into.")}
+  <label class="search-field">${icon("search")}<input id="channel-search" type="search" placeholder="Find a channel" aria-label="Find a channel"></label>
+  <div class="channel-grid" id="channel-list">${channels.map(channelBlock).join("")}</div>`;
 }
 
 async function renderChannel(id) {
   const c = channels.find((x) => x.id === id);
-  if (!c) return empty("Channel not found", `<a class="text-button" href="#/channels">See all channels</a>`);
+  if (!c) return empty("There's no channel by that name", "", "", `<a class="outline-button" href="#/channels">See the channels</a>`);
   const posts = await fetchPosts([[fb.where("channelId", "==", c.id)]]);
-  const isJoined = joined.has(c.id);
-  return `<a class="back-link" href="#/channels">← All channels</a>
-  <header class="channel-header">
-    <h1><span class="hash">#</span>${escapeHTML(c.name)}</h1>
+  return `<header class="channel-banner dye-${c.dye}">
+    ${mark(c.id)}
+    <h1>${escapeHTML(c.name)}</h1>
     <p>${escapeHTML(c.description)}</p>
-    <div class="channel-header-meta"><span>${plural(c.members, "member")}</span>
-      <button class="outline-button ${isJoined ? "is-joined" : ""}" data-join="${escapeHTML(c.id)}">${isJoined ? "Leave channel" : "Join channel"}</button></div>
+    <footer>${memberCount(c)}${joinButton(c)}</footer>
   </header>
-  ${composerHTML(c)}
-  ${postList(posts, "No posts yet", "Start the first conversation in this channel.")}`;
+  ${composePrompt(`Say something in ${escapeHTML(c.name)}`, c.id)}
+  ${postList(posts, "Quiet in here", "The first post sets the tone.")}`;
 }
 
 /* ─── Profiles ────────────────────────────────────────────────────────── */
+// Followers, or who someone follows.
+async function renderPeople(username, which) {
+  const person = username === me.username ? me : await profileByUsername(username);
+  if (!person) return empty("Nobody by that name", `There's no @${escapeHTML(username || "")} on RUNE.`);
+  const { collection, query, where, limit, getDocs, db } = fb;
+  const isFollowers = which === "followers";
+  const snap = await getDocs(query(collection(db, "follows"), where(isFollowers ? "followingId" : "followerId", "==", person.id), limit(200)));
+  const ids = snap.docs.map((d) => d.data()[isFollowers ? "followerId" : "followingId"]);
+  await loadProfiles(ids);
+  const people = ids.map((id) => profiles.get(id)).filter((p) => p && !blocked.has(p.id));
+  const self = person.id === me.id;
+  const name = escapeHTML(person.displayName);
+  return `<a class="back-link" href="#/u/${encodeURIComponent(person.username)}">${icon("back")}${self ? "Your profile" : name}</a>
+    ${pageHead(isFollowers ? (self ? "Your followers" : `Who follows ${name}`) : self ? "Who you follow" : `Who ${name} follows`, "")}
+    ${people.length
+      ? `<div class="people-list">${people.map((p) => personRow(p, true, self && isFollowers ? `<button class="text-button" data-drop-follower="${p.id}">Remove</button>` : "")).join("")}</div>`
+      : empty("Nobody yet", isFollowers ? "Followers are listed here." : "People worth following are in Explore.")}`;
+}
+
+async function dropFollower(btn) {
+  if (!confirmed(btn, "Remove them?")) return;
+  try {
+    await fb.deleteDoc(fb.doc(fb.db, "follows", `${btn.dataset.dropFollower}_${me.id}`));
+    btn.closest(".person-row").remove();
+    toast("Removed. They aren't told.");
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// What someone has said under other people's posts.
+async function repliesHTML(person, self) {
+  const { collectionGroup, query, where, orderBy, limit, getDocs, db } = fb;
+  const snap = await getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", person.id), orderBy("createdAt", "desc"), limit(50)));
+  const replies = snap.docs.map((d) => ({ id: d.id, postId: d.ref.parent.parent.id, ...d.data() }));
+  const posts = new Map((await postsById([...new Set(replies.map((c) => c.postId))])).map((p) => [p.id, p]));
+  await loadProfiles([...posts.values()].map((p) => p.authorId));
+  const shown = replies.filter((c) => posts.has(c.postId) && !blocked.has(posts.get(c.postId).authorId));
+  if (!shown.length) return empty("No replies yet", self ? "What you say under other posts is kept here." : `@${escapeHTML(person.username)} hasn't answered anyone.`);
+  return `<div class="post-list">${shown.map((c) => {
+    const p = posts.get(c.postId);
+    const channel = channels.find((x) => x.id === p.channelId);
+    const when = toDate(c.createdAt);
+    const words = p.body || (p.kind === "clip" ? "a clip" : "photos");
+    return `<article class="reply-row${channel ? ` dye-${channel.dye}` : ""}"><span class="stave">${channel ? mark(channel.id) : ""}</span>
+      <div><p class="reply-to">To <a href="#/p/${p.id}"><strong>${escapeHTML(authorOf(p).displayName)}</strong>: ${escapeHTML(words.length > 90 ? words.slice(0, 90) + "…" : words)}</a></p>
+      <p class="reply-words">${richText(c.body)}</p><time datetime="${when.toISOString()}">${timeAgo(when)}</time></div></article>`;
+  }).join("")}</div>`;
+}
+
+// The pinned post comes first, and isn't repeated further down.
+async function profilePosts(person) {
+  const posts = await fetchPosts([[fb.where("authorId", "==", person.id)]], FEED_LIMIT, { everyone: true });
+  const pin = posts && person.pinned ? (await postsById([person.pinned])).find((p) => p.authorId === person.id) : null;
+  if (!pin) return posts;
+  const without = (list) => {
+    if (!list) return list;
+    const rest = list.filter((p) => p.id !== pin.id);
+    rest.older = list.older && (async () => without(await list.older()));
+    return rest;
+  };
+  const rest = without(posts);
+  const all = [{ ...(await decoratePosts([pin]))[0], isPinned: true }, ...rest];
+  all.older = rest.older;
+  return all;
+}
+async function setPinned(postId) {
+  try {
+    if (postId) checkMayAct();
+    await fb.updateDoc(fb.doc(fb.db, "users", me.id), { pinned: postId });
+    me.pinned = postId;
+    toast(postId ? "Pinned to the top of your profile" : "Unpinned");
+    if (currentRoute().arg === me.username) renderPage();
+  } catch (e) {
+    fail(e, "That didn't go through. Try again.");
+  }
+}
+
 async function renderProfile(username) {
   const person = username === me.username ? me : await profileByUsername(username);
-  if (!person) return empty("No one here", `There's no one on RUNE called @${escapeHTML(username || "")}.`);
+  if (!person) return empty("Nobody by that name", `There's no @${escapeHTML(username || "")} on RUNE.`);
   const { collection, query, where, getDocs, getCountFromServer, db } = fb;
   const follows = collection(db, "follows");
   const self = person.id === me.id;
@@ -920,41 +1878,49 @@ async function renderProfile(username) {
     getDocs(query(collection(db, "channelMembers"), where("uid", "==", person.id))),
     self ? null : fb.getDoc(fb.doc(db, "follows", `${person.id}_${me.id}`))
   ]);
-  const canMessage = !self && (followsMe?.exists() || conversations.some((c) => c.members.includes(person.id)));
+  const isBlocked = blocked.has(person.id);
+  const canMessage = !self && !isBlocked && (followsMe?.exists() || conversations.some((c) => c.members.includes(person.id)));
   const joinedHere = memberships.docs.map((d) => channels.find((c) => c.id === d.data().channelId)).filter(Boolean);
   const since = person.createdAt ? toDate(person.createdAt).toLocaleDateString(undefined, { month: "long", year: "numeric" }) : "";
 
   let body;
-  if (profileTab === "channels") {
+  if (isBlocked) {
+    body = empty(`You've blocked @${escapeHTML(person.username)}`, "Their posts are hidden, and they can't reply, message, follow or like.", "", `<button class="outline-button" data-safety="unblock/${person.id}">Unblock</button>`);
+  } else if (profileTab === "channels") {
     body = joinedHere.length
-      ? `<ul class="channel-list">${joinedHere.map(channelRow).join("")}</ul>`
-      : empty("No channels yet", self ? "Channels you join will show up here." : `@${escapeHTML(person.username)} hasn't joined any channels.`);
+      ? `<ul class="channel-list">${joinedHere.map((c) => channelRow(c)).join("")}</ul>`
+      : empty("No channels yet", self ? "The ones you join are listed here." : `@${escapeHTML(person.username)} hasn't joined any.`);
+  } else if (profileTab === "replies") {
+    body = await repliesHTML(person, self);
+  } else if (profileTab === "media") {
+    const posts = await fetchPosts([[where("authorId", "==", person.id), where("kind", "in", ["photo", "clip"])]], FEED_LIMIT, { everyone: true });
+    body = postList(posts, "No photos or clips yet", "");
   } else {
-    const posts = await fetchPosts([[where("authorId", "==", person.id)]]);
-    body = postList(posts, "No posts yet", self ? "When you publish something, it will appear here." : `@${escapeHTML(person.username)} hasn't posted yet.`);
+    const posts = await profilePosts(person);
+    body = postList(posts, self ? "Your page is blank" : "Nothing posted yet", self ? "Whatever you publish is kept here." : `@${escapeHTML(person.username)} is still finding the words.`);
   }
 
   const website = person.website ? `<a class="profile-fact" href="${escapeHTML(person.website)}" target="_blank" rel="noopener nofollow ugc">${icon("link")}${escapeHTML(person.website.replace(/^https?:\/\//, "").replace(/\/$/, ""))}</a>` : "";
   return `<header class="profile-header">
+    <div class="profile-cover dye-${personDye(person)}" aria-hidden="true">${mark(joinedHere[0]?.id)}</div>
     ${avatar(person, "xl")}
     <div class="profile-info">
       <h1>${escapeHTML(person.displayName)}</h1>
       <p class="handle">@${escapeHTML(person.username)}</p>
-      ${person.bio ? `<p class="bio">${escapeHTML(person.bio)}</p>` : self ? `<p class="bio muted">No bio yet. <a class="text-button" href="#/settings">Add one</a></p>` : ""}
+      ${person.bio ? `<p class="bio">${richText(person.bio)}</p>` : self ? `<p class="bio muted">Nothing about you yet. <a class="text-button" href="#/settings">Add a line</a></p>` : ""}
       <div class="profile-facts">
         ${website}
         ${since ? `<span class="profile-fact">${icon("calendar")}Joined ${since}</span>` : ""}
       </div>
-      <p class="profile-counts"><strong id="follower-count" data-count="${followers.data().count}">${followers.data().count}</strong> ${followers.data().count === 1 ? "follower" : "followers"} <span class="sep">·</span> <strong>${followingCount.data().count}</strong> following</p>
+      <p class="profile-counts"><a href="#/u/${encodeURIComponent(person.username)}/followers"><strong id="follower-count" data-count="${followers.data().count}">${followers.data().count}</strong> ${followers.data().count === 1 ? "follower" : "followers"}</a><a href="#/u/${encodeURIComponent(person.username)}/following"><strong>${followingCount.data().count}</strong> following</a>${followsMe?.exists() ? `<span class="follows-you">Follows you</span>` : ""}</p>
     </div>
     <div class="profile-actions">${self
       ? `<a class="outline-button" href="#/settings">Edit profile</a>`
-      : `${canMessage ? `<a class="outline-button" href="#/dms/${encodeURIComponent(person.username)}">Message</a>` : ""}${followButton(person)}`}
-      ${followsMe?.exists() ? `<p class="follows-you">Follows you</p>` : ""}</div>
+      : `${canMessage ? `<a class="outline-button" href="#/dms/${encodeURIComponent(person.username)}">Message</a>` : ""}${isBlocked ? "" : followButton(person)}<button class="outline-button square" data-menu="person/${person.id}" aria-haspopup="menu" aria-label="More for @${escapeHTML(person.username)}" title="More">${icon("more")}</button>`}</div>
   </header>
-  <div class="feed-tabs profile-tabs" role="tablist">
-    <button class="feed-tab ${profileTab === "posts" ? "active" : ""}" data-profile-tab="posts" role="tab" aria-selected="${profileTab === "posts"}">Posts</button>
-    <button class="feed-tab ${profileTab === "channels" ? "active" : ""}" data-profile-tab="channels" role="tab" aria-selected="${profileTab === "channels"}">Channels</button>
+  ${muted.has(person.id) && !isBlocked ? `<p class="muted-line">You've muted @${escapeHTML(person.username)}. <button class="text-button" data-safety="unmute/${person.id}">Unmute</button></p>` : ""}
+  <div class="feed-tabs profile-tabs" role="tablist"${isBlocked ? " hidden" : ""}>
+    ${[["posts", "Posts"], ["replies", "Replies"], ...(mediaBase ? [["media", "Photos and clips"]] : []), ["channels", "Channels"]].map(([k, label]) => `<button class="feed-tab ${profileTab === k ? "active" : ""}" data-profile-tab="${k}" role="tab" aria-selected="${profileTab === k}">${label}</button>`).join("")}
   </div>
   ${body}`;
 }
@@ -964,42 +1930,71 @@ let pendingAvatar = null; // undefined = unchanged, "" = removed, data URL = new
 
 async function renderSettings() {
   pendingAvatar = undefined;
+  const theme = themePref();
+  const [reports] = await Promise.all([myReports().catch((e) => { console.error(e); return null; }), loadProfiles([...blocked, ...muted])]);
   return `${pageHead("Settings", "")}
+  <section class="settings-section">
+    <h2>Appearance</h2>
+    <fieldset class="segmented"><legend class="visually-hidden">Theme</legend>
+      ${[["system", "Match device"], ["light", "Light"], ["dark", "Dark"]].map(([v, label]) => `<label><input type="radio" name="theme" value="${v}" ${theme === v ? "checked" : ""}><span>${label}</span></label>`).join("")}
+    </fieldset>
+    <label class="check-row"><input type="checkbox" id="shortcuts-toggle" ${shortcutsOn() ? "checked" : ""}><span><strong>Keyboard shortcuts</strong><small>Press ? anywhere to see them.</small></span></label>
+  </section>
   <section class="settings-section">
     <h2>Profile</h2>
     <form id="profile-form" class="profile-form" novalidate>
       <div class="avatar-edit">
         <span id="avatar-preview">${avatar(me, "lg")}</span>
         <div>
-          <label class="outline-button file-button">Change picture<input type="file" id="avatar-input" accept="image/png,image/jpeg,image/webp" hidden></label>
+          <label class="outline-button file-button">Change picture<input type="file" id="avatar-input" class="visually-hidden" accept="image/png,image/jpeg,image/webp"></label>
           <button type="button" class="text-button" id="avatar-remove" ${me.avatar ? "" : "hidden"}>Remove</button>
-          <p class="field-hint">JPG, PNG or WebP. It's cropped to a square.</p>
+          <p class="field-hint">JPEG, PNG or WebP, cropped to a square.</p>
         </div>
       </div>
       <label for="edit-name">Display name</label>
       <input id="edit-name" maxlength="40" value="${escapeHTML(me.displayName)}" required>
       <label for="edit-bio">Bio <span class="field-count" id="bio-count">${(me.bio || "").length}/280</span></label>
-      <textarea id="edit-bio" maxlength="280" rows="3" placeholder="A line or two about you">${escapeHTML(me.bio || "")}</textarea>
+      <textarea id="edit-bio" maxlength="280" rows="3" placeholder="A line or two is plenty">${escapeHTML(me.bio || "")}</textarea>
       <label for="edit-website">Website</label>
       <input id="edit-website" maxlength="200" inputmode="url" placeholder="yoursite.com" value="${escapeHTML(me.website || "")}">
+      <fieldset class="dye-pick"><legend>Your colour</legend>${DYES.map((d) => `<label class="dye-${d}" title="${d[0].toUpperCase() + d.slice(1)}"><input type="radio" name="dye" value="${d}" ${personDye(me) === d ? "checked" : ""}><span class="visually-hidden">${d}</span></label>`).join("")}</fieldset>
       <p class="error" id="profile-error" role="alert"></p>
       <button class="primary" type="submit">Save profile</button>
     </form>
   </section>
   <section class="settings-section">
     <h2>Account</h2>
+    ${suspension ? `<div class="suspended-box"><p><strong>Your account is suspended${suspension.until ? ` until ${toDate(suspension.until).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" })}` : ""}.</strong></p><p>Reason given: ${escapeHTML(suspension.reason)}</p><p>You can read, but not post, reply, message, like or follow. <a class="text-button" href="#/contact">Ask for another look</a></p></div>` : ""}
     <dl class="settings-list">
-      <dt>Email</dt><dd>${escapeHTML(me.email)}</dd>
-      <dt>Username</dt><dd>@${escapeHTML(me.username)} <span class="muted">· can't be changed</span></dd>
+      <dt>Email</dt><dd>${escapeHTML(me.email)} ${isVerified() ? `<span class="muted">(confirmed)</span>` : `<button class="text-button" data-verify="send">Send the confirmation link again</button>`}</dd>
+      <dt>Username</dt><dd>@${escapeHTML(me.username)} <span class="muted">(can't be changed)</span></dd>
+      <dt>Password</dt><dd><button class="text-button" id="settings-reset">Email me a link to change it</button></dd>
     </dl>
-    <button class="outline-button" id="settings-logout">Log out</button>
-  </section>`;
+    <button class="outline-button" id="settings-logout">${icon("logout")}Log out</button>
+  </section>
+  <section class="settings-section">
+    <h2>People and reports</h2>
+    ${safetyList("Blocked", blocked, "unblock", "Unblock", "Nobody. A block stops someone replying, messaging, following or liking.")}
+    ${safetyList("Muted", muted, "unmute", "Unmute", "Nobody. Muting hides someone's posts without telling them.")}
+    <h3>Your reports</h3>
+    ${!reports ? `<p class="muted">Your reports didn't load.</p>` : reports.length ? `<ul class="report-mine">${reports.map((x) => `<li><span>${REASONS[x.reason]}<small>${{ user: "A person", post: "A post", comment: "A reply" }[x.targetType]}, ${timeAgo(toDate(x.createdAt))}</small></span><strong>${{ open: "Waiting", actioned: "Acted on", dismissed: "No action" }[x.status]}</strong></li>`).join("")}</ul>` : `<p class="muted">You haven't reported anything.</p>`}
+  </section>
+  <section class="settings-section">
+    <h2>The fine print</h2>
+    <p class="link-row"><a class="text-button" href="#/terms">Terms of Service</a><a class="text-button" href="#/privacy">Privacy Policy</a><a class="text-button" href="#/guidelines">Community Guidelines</a><a class="text-button" href="#/cookies">Cookie Policy</a><a class="text-button" href="#/copyright">Copyright Policy</a></p>
+  </section>
+  <section class="settings-section">
+    <h2>Delete your account</h2>
+    <p class="muted">Your profile, posts, replies, likes, follows and saved posts are deleted for good. Messages you've sent stay with the people you sent them to.</p>
+    <button class="outline-button danger" id="settings-delete">${icon("trash")}Delete account</button>
+  </section>
+  <div id="usage-panel">${usagePanelHTML()}</div>`;
 }
 
 // Center-crop and shrink an image file to a small square JPEG data URL.
 async function resizeAvatar(file) {
-  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) throw new Error("Choose a JPG, PNG or WebP image.");
-  if (file.size > 15 * 1024 * 1024) throw new Error("That image is too large. Pick one under 15 MB.");
+  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) throw new Error("Pictures need to be JPEG, PNG or WebP.");
+  if (file.size > 15 * 1024 * 1024) throw new Error("That picture is over 15 MB. Try a smaller one.");
   const bitmap = await createImageBitmap(file);
   const side = Math.min(bitmap.width, bitmap.height);
   const canvas = document.createElement("canvas");
@@ -1013,7 +2008,7 @@ async function resizeAvatar(file) {
     const url = canvas.toDataURL("image/jpeg", quality);
     if (url.length <= AVATAR_MAX_CHARS) return url;
   }
-  throw new Error("That image couldn't be made small enough. Try another.");
+  throw new Error("That picture won't shrink far enough. Try another.");
 }
 
 function normalizeWebsite(raw) {
@@ -1035,12 +2030,13 @@ async function saveProfile(form) {
   const displayName = $("#edit-name").value.trim();
   const bio = $("#edit-bio").value.trim();
   const website = normalizeWebsite($("#edit-website").value);
-  if (!displayName) return err("Enter a display name.");
-  if (bio.length > 280) return err("Keep your bio under 280 characters.");
-  if (website === null) return err("That website address doesn't look right.");
+  if (!displayName) return err("You need a display name.");
+  if (bio.length > 280) return err("Your bio has room for 280 characters.");
+  if (website === null) return err("That web address doesn't look right.");
 
-  const update = { displayName, bio, website };
+  const update = { displayName, bio, website, dye: form.elements.dye.value };
   if (pendingAvatar !== undefined) update.avatar = pendingAvatar;
+  if (suspension) return err("A suspended account can't change its profile.");
   const btn = form.querySelector("[type=submit]");
   btn.disabled = true;
   try {
@@ -1052,41 +2048,200 @@ async function saveProfile(form) {
     toast("Profile saved");
     $("#edit-website").value = website;
   } catch (e) {
-    fail(e, "Your profile couldn't be saved.");
+    fail(e, "Your profile didn't save. Try again.");
   } finally {
     btn.disabled = false;
   }
 }
 
-/* ─── Sections that aren't built yet ──────────────────────────────────── */
-const notYet = (title, desc) => `${pageHead(title, "")}<div class="not-yet"><p class="eyebrow">NOT BUILT YET</p><p>${desc}</p></div>`;
-const renderLive = async () => notYet("Live", "Livestreams and live chat will live here. This needs streaming infrastructure and is planned for a later phase.");
-/* ─── Clips ───────────────────────────────────────────────────────────── */
-async function renderClips() {
-  if (!mediaBase) return notYet("Clips", "Short videos need media storage, which isn't connected to this copy of RUNE yet. Setup steps are in the README.");
-  const clips = await fetchPosts([[fb.where("kind", "==", "clip")]], CLIPS_LIMIT);
-  const end = clips && clips.length === CLIPS_LIMIT
-    ? `That's the ${CLIPS_LIMIT} newest clips. Older ones are on people's profiles and in channels.`
-    : "That's every clip for now.";
-  let list;
-  if (clips === null) list = empty("Couldn't load clips", "Check your connection and try again.");
-  else if (!clips.length) list = empty("No clips yet", "Post the first one: a video up to a minute long.");
-  else list = `<div class="post-list clip-list">${clips.map(postHTML).join("")}</div><p class="feed-end">${end}</p>`;
-  return `${pageHead("Clips", `Short videos, up to ${CLIP_MAX_SECONDS} seconds. Nothing plays until you press play.`)}
-  ${composerHTML(null, { clipsOnly: true })}
-  ${list}`;
+/* ─── Closing an account ──────────────────────────────────────────────── */
+// Everything is deleted as the person themself, under the same rules as any
+// other delete. It can be run again if it stops part way.
+async function deleteAccount(password, say) {
+  const { collection, collectionGroup, query, where, orderBy, getDocs, getDoc, doc, writeBatch, deleteDoc, increment, db } = fb;
+  const user = fb.auth.currentUser, uid = me.id;
+  try {
+    await fb.reauthenticateWithCredential(user, fb.EmailAuthProvider.credential(user.email, password));
+  } catch (e) {
+    throw isNetworkError(e) ? e : new Notice(e.code === "auth/too-many-requests" ? AUTH_ERRORS[e.code] : "That isn't your password.");
+  }
+  try {
+    const mine = async (col, field) => (await getDocs(query(collection(db, col), where(field, "==", uid)))).docs;
+    const stillThere = async (postId) => (await getDoc(doc(db, "posts", postId))).exists();
+    say("Deleting replies…");
+    for (const d of (await getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", uid), orderBy("createdAt", "desc")))).docs) {
+      const post = d.ref.parent.parent;
+      const batch = writeBatch(db);
+      batch.delete(d.ref);
+      if (await stillThere(post.id)) batch.update(post, { commentCount: increment(-1), lastRemovedCommentId: d.id });
+      await batch.commit();
+      await deleteDoc(doc(db, "notifications", `comment_${d.id}`)).catch(() => {}); // it may already be gone
+    }
+    say("Deleting likes…");
+    for (const d of await mine("likes", "uid")) {
+      const { postId } = d.data();
+      const batch = writeBatch(db);
+      batch.delete(d.ref);
+      if (await stillThere(postId)) batch.update(doc(db, "posts", postId), { likeCount: increment(-1) });
+      await batch.commit();
+      await deleteDoc(doc(db, "notifications", `like_${postId}_${uid}`)).catch(() => {});
+    }
+    say("Deleting posts…");
+    for (const d of await mine("posts", "authorId")) {
+      await deleteDoc(d.ref);
+      await deleteMedia(validMedia(d.data()));
+    }
+    say("Tidying up…");
+    for (const [col, field] of [["follows", "followerId"], ["follows", "followingId"], ["channelMembers", "uid"], ["blocks", "blockerId"], ["mutes", "muterId"], ["bookmarks", "uid"], ["notifications", "recipientId"]]) {
+      for (const d of await mine(col, field)) {
+        await deleteDoc(d.ref);
+        if (field === "followerId") await deleteDoc(doc(db, "notifications", `follow_${uid}_${d.data().followingId}`)).catch(() => {});
+      }
+    }
+    const last = writeBatch(db);
+    last.delete(doc(db, "users", uid));
+    last.delete(doc(db, "usernames", me.username));
+    Object.keys(LIMITS).forEach((kind) => last.delete(doc(db, "limits", uid, "turns", kind)));
+    await last.commit();
+    await user.delete();
+  } catch (e) {
+    console.error(e);
+    throw new Notice("That stopped part way, so some of it is still there. Try again to finish.");
+  }
 }
+function openDeleteAccount() {
+  openSheet({
+    title: "Delete your account",
+    intro: "Your profile, posts, replies, likes and follows are deleted, and your username becomes free for someone else. Messages you've sent stay with the people you sent them to. This can't be undone.",
+    fields: `<label for="delete-password">Password</label><input id="delete-password" name="password" type="password" autocomplete="current-password" required>`,
+    submit: "Delete for good", danger: true,
+    run: async ({ password }) => {
+      const btn = $("#sheet-form [type=submit]");
+      await deleteAccount(password, (words) => (btn.textContent = words)).catch((e) => { btn.textContent = "Delete for good"; throw e; });
+      toast("Your account is gone. Go well.");
+    }
+  });
+}
+
+/* ─── Live (not built yet) ────────────────────────────────────────────── */
+const notYet = (markId, title, desc, action = "") => `<div class="not-yet">${mark(markId)}<h1>${title}</h1><p>${desc}</p>${action}</div>`;
+const renderLive = async () => notYet("live", "Nothing on air",
+  "RUNE can't carry live broadcasts yet. When it can, this is where they'll be.",
+  mediaBase ? `<a class="outline-button" href="#/clips">Watch a clip instead</a>` : `<a class="outline-button" href="#/channels">See the channels</a>`);
+
+/* ─── Clips ───────────────────────────────────────────────────────────── */
+let clipOrder = []; // ids of the clips last listed, for next and previous
+
+async function renderClips(clipId) {
+  if (!mediaBase) {
+    return notYet("movies", "Clips aren't open yet",
+      "Short videos will live here. The rest of RUNE is ready now.",
+      `<a class="outline-button" href="#/explore">Look around</a>`);
+  }
+  if (clipId) return renderClip(clipId);
+  const clips = await fetchPosts([[fb.where("kind", "==", "clip")]], CLIPS_LIMIT);
+  clipOrder = (clips || []).map((p) => p.id);
+  const head = pageHead("Clips", "A minute at most. They play once, then stop.", `<button class="primary" data-compose-clip>Post a clip</button>`);
+  if (clips === null) return head + empty("The clips didn't load", "Check your connection, then reload.");
+  if (!clips.length) return head + empty("No clips yet", "The first one could be yours: a video up to a minute long.", "movies");
+  const end = clips.length === CLIPS_LIMIT
+    ? `The ${CLIPS_LIMIT} newest. Older ones live in their channels and on profiles.`
+    : "That's every clip there is.";
+  return `${head}<div class="clip-grid">${clips.map((p) => {
+    const name = escapeHTML(authorOf(p).displayName);
+    const m = validMedia(p)[0];
+    if (!m) return "";
+    return `<a class="clip-card" href="#/clips/${p.id}" aria-label="${p.body ? escapeHTML(p.body.slice(0, 120)) : "Clip"}, by ${name}">
+      ${clipStill(m)}<span class="play-mark">${icon("play")}</span>
+      <span class="clip-caption">${p.body ? `<strong>${escapeHTML(p.body.slice(0, 90))}</strong>` : ""}<span>${name}</span></span></a>`;
+  }).join("")}</div><p class="feed-end">${end}</p>`;
+}
+
+// One clip, with the next and previous ones a click or arrow key away.
+async function renderClip(id) {
+  const [snap, list] = await Promise.all([
+    fb.getDoc(fb.doc(fb.db, "posts", id)),
+    clipOrder.length ? null : queryPosts([fb.where("kind", "==", "clip")], CLIPS_LIMIT)
+  ]);
+  if (list) clipOrder = list.map((p) => p.id);
+  const media = snap.exists() && validMedia(snap.data())[0];
+  if (!media || media.type !== "video") return empty("This clip is gone", "It was deleted or taken down.", "movies", `<a class="outline-button" href="#/clips">See all clips</a>`);
+  const [post] = await decoratePosts([{ id: snap.id, ...snap.data(), created: toDate(snap.data().createdAt) }]);
+  const at = clipOrder.indexOf(id);
+  const step = (target, name, label) => target
+    ? `<a class="icon-button" href="#/clips/${target}" data-clip-step="${name}" aria-label="${label}" title="${label}">${icon(name)}</a>`
+    : `<span class="icon-button off" aria-hidden="true">${icon(name)}</span>`;
+  return {
+    html: `<div class="clip-page">
+      <div class="clip-stage"><video id="clip-video" src="${escapeHTML(media.url)}" poster="${escapeHTML(posterSrc(media))}" ${dims(media)} controls playsinline></video></div>
+      <div class="clip-side">
+        <nav class="clip-nav" aria-label="Clips"><a class="back-link" href="#/clips">${icon("back")}All clips</a>${step(at > 0 && clipOrder[at - 1], "prev", "Newer clip")}${step(at >= 0 && clipOrder[at + 1], "next", "Older clip")}</nav>
+        ${postHTML(post, { full: true, media: false })}
+      </div></div>`,
+    after: () => {
+      $("#clip-video").play().catch(() => {}); // the browser may want a click first
+      openComments(post.id);
+    }
+  };
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") setMenu(false);
+  if (e.target.closest?.("input, textarea, select, video, dialog")) return;
+  const name = { ArrowLeft: "prev", ArrowRight: "next" }[e.key];
+  if (name) $(`[data-clip-step="${name}"]`)?.click();
+});
+
+/* ─── Keyboard shortcuts ──────────────────────────────────────────────── */
+// On unless switched off in Settings; remembered per device.
+const shortcutsOn = () => { try { return localStorage.getItem("rune-shortcuts") !== "off"; } catch { return true; } };
+function setShortcuts(on) {
+  try { on ? localStorage.removeItem("rune-shortcuts") : localStorage.setItem("rune-shortcuts", "off"); } catch { /* private window */ }
+}
+const GO_KEYS = { h: ["/", "Home"], e: ["/explore", "Explore"], c: ["/channels", "Channels"], n: ["/notifications", "Notifications"], m: ["/dms", "Messages"], s: ["/saved", "Saved"] };
+const POST_KEYS = { l: ["[data-like]", "Like it"], r: ["[data-comment-toggle]", "Reply"], q: ["[data-quote]", "Quote it"], b: ["[data-save]", "Save it"] };
+function showShortcuts() {
+  const rows = (list) => `<dl class="keys">${list.map(([k, what]) => `<div><dt>${k.split(" ").map((x) => `<kbd>${x}</kbd>`).join(" ")}</dt><dd>${what}</dd></div>`).join("")}</dl>`;
+  openSheet({ title: "Keyboard shortcuts", fields: `
+    ${rows([["n", "New post"], ["/", "Search"], ["?", "This list"]])}
+    <h3>On a feed</h3>${rows([["j", "Next post"], ["k", "Previous post"], ...Object.entries(POST_KEYS).map(([k, [, what]]) => [k, what])])}
+    <h3>Go to</h3>${rows(Object.entries(GO_KEYS).map(([k, [, what]]) => [`g ${k}`, what]))}` });
+}
+let goKeyAt = 0;
+document.addEventListener("keydown", (e) => {
+  if (!me || e.ctrlKey || e.metaKey || e.altKey || !shortcutsOn()) return;
+  if (e.target.closest?.("input, textarea, select, video") || $("dialog[open]") || $("#menu").matches(":popover-open")) return;
+  const key = e.key.toLowerCase();
+  const going = Date.now() - goKeyAt < 1500;
+  goKeyAt = 0;
+  if (going && GO_KEYS[key]) go(GO_KEYS[key][0]);
+  else if (key === "g") goKeyAt = Date.now();
+  else if (key === "n") openComposer();
+  else if (key === "?") showShortcuts();
+  else if (key === "/") {
+    const field = $("#explore-search, #rail-search input");
+    field?.checkVisibility() ? field.focus() : go("/explore");
+  } else if (key === "j" || key === "k") {
+    const posts = $$("#page-content .post");
+    const at = posts.indexOf(document.activeElement?.closest(".post"));
+    const next = posts[at < 0 ? 0 : at + (key === "j" ? 1 : -1)];
+    next?.focus({ preventScroll: true });
+    next?.scrollIntoView({ block: "start" });
+  } else if (POST_KEYS[key]) document.activeElement?.closest(".post")?.querySelector(POST_KEYS[key][0]).click();
+  else return;
+  e.preventDefault();
+});
 
 /* ─── Single post ─────────────────────────────────────────────────────── */
 async function renderPost(postId) {
-  const back = `<button class="back-link" data-history-back>← Back</button>`;
-  if (!postId) return empty("Post not found", "");
+  const back = `<button class="back-link" data-history-back>${icon("back")}Back</button>`;
+  if (!postId) return empty("There's no post here", "The link might be missing its end.");
   const snap = await fb.getDoc(fb.doc(fb.db, "posts", postId));
-  if (!snap.exists()) return `${back}${empty("This post was deleted", "Its author removed it.")}`;
+  if (!snap.exists()) return `${back}${empty("This post is gone", "It was deleted or taken down.")}`;
   const [post] = await decoratePosts([{ id: snap.id, ...snap.data(), created: toDate(snap.data().createdAt) }]);
   return {
-    html: `${back}<div class="post-list single-post">${postHTML(post)}</div>`,
-    after: () => $(`[data-comment-toggle="${post.id}"]`)?.click()
+    html: `${back}<div class="post-list single-post">${postHTML(post, { full: true })}</div>`,
+    after: () => openComments(post.id)
   };
 }
 
@@ -1094,7 +2249,7 @@ async function renderPost(postId) {
 async function renderNotifications() {
   const { collection, query, where, orderBy, limit, getDocs, getDoc, doc, documentId, writeBatch, db } = fb;
   const snap = await getDocs(query(collection(db, "notifications"), where("recipientId", "==", me.id), orderBy("createdAt", "desc"), limit(50)));
-  const notes = snap.docs.map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
+  const notes = snap.docs.map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) })).filter((n) => !isHidden(n.actorId));
 
   // Fetch the people, posts and replies the notifications point to.
   await loadProfiles(notes.map((n) => n.actorId));
@@ -1105,32 +2260,42 @@ async function renderNotifications() {
     ps.forEach((p) => posts.set(p.id, p.data()));
   }
   const replies = new Map();
-  await Promise.all(notes.filter((n) => n.type === "comment" && posts.has(n.postId)).map(async (n) => {
+  await Promise.all(notes.filter((n) => n.commentId && posts.has(n.postId)).map(async (n) => {
     const c = await getDoc(doc(db, "posts", n.postId, "comments", n.commentId));
     if (c.exists()) replies.set(n.commentId, c.data().body);
   }));
 
+  // Likes on the same post share a line.
+  const rows = [];
+  const likesOn = new Map();
+  notes.forEach((n) => {
+    const row = n.type === "like" && likesOn.get(n.postId);
+    if (row) { row.actors.push(n.actorId); row.read &&= n.read; return; }
+    rows.push({ ...n, actors: [n.actorId] });
+    if (n.type === "like") likesOn.set(n.postId, rows.at(-1));
+  });
+
   const snippet = (text) => escapeHTML(text.length > 120 ? text.slice(0, 120) + "…" : text);
-  const items = notes.map((n) => {
-    const actor = profiles.get(n.actorId) || { displayName: "Someone", username: "" };
-    const who = `<strong>${escapeHTML(actor.displayName)}</strong>`;
+  const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post" };
+  const items = rows.map((n) => {
+    const actors = n.actors.map((id) => profiles.get(id) || GONE);
+    const [actor] = actors;
+    const strong = (p) => `<strong>${escapeHTML(p.displayName)}</strong>`;
+    const who = actors.length === 1 ? strong(actor) : actors.length === 2 ? `${strong(actor)} and ${strong(actors[1])}` : `${strong(actor)} and ${actors.length - 1} others`;
     const post = posts.get(n.postId);
-    let text, link, detail = "";
-    if (n.type === "follow") {
-      text = `${who} followed you`;
-      link = `#/u/${encodeURIComponent(actor.username)}`;
-    } else {
-      text = n.type === "like" ? `${who} liked your post` : `${who} replied to your post`;
-      link = `#/p/${encodeURIComponent(n.postId)}`;
-      if (n.type === "comment" && replies.has(n.commentId)) detail = `<p class="note-quote">${snippet(replies.get(n.commentId))}</p>`;
+    const link = n.type === "follow" ? `#/u/${encodeURIComponent(actor.username)}` : `#/p/${encodeURIComponent(n.postId)}`;
+    let detail = "";
+    if (n.type !== "follow") {
+      if (replies.has(n.commentId)) detail = `<p class="note-quote">${snippet(replies.get(n.commentId))}</p>`;
       const postText = post && (post.body || (post.kind === "clip" ? "A clip" : "Photos"));
-      detail += post ? `<p class="note-snippet">${snippet(postText)}</p>` : `<p class="note-snippet muted">This post was deleted.</p>`;
+      detail += post ? `<p class="${["mention", "quote"].includes(n.type) && !n.commentId ? "note-quote" : "note-snippet"}">${snippet(postText)}</p>` : `<p class="note-snippet muted">That post is gone.</p>`;
     }
     return `<li class="note${n.read ? "" : " unread"}">
       <a class="note-link" href="${link}">
-        ${avatar(actor)}
+        <span class="note-kind${n.type === "like" ? " is-like" : ""}">${icon({ like: "heart", comment: "reply", follow: "user", mention: "pen", quote: "quote" }[n.type])}</span>
         <div class="note-body">
-          <p class="note-text">${text} <time datetime="${n.created.toISOString()}">${timeAgo(n.created)}</time></p>
+          <span class="note-faces">${actors.slice(0, 6).map((p) => avatar(p, "sm")).join("")}</span>
+          <p class="note-text">${who} ${SAID[n.type] || ""} <time datetime="${n.created.toISOString()}">${timeAgo(n.created)}</time></p>
           ${detail}
         </div>
       </a>
@@ -1139,8 +2304,8 @@ async function renderNotifications() {
   }).join("");
 
   return {
-    html: `${pageHead("Notifications", "Likes, replies, and new followers.")}
-      ${notes.length ? `<ul class="note-list">${items}</ul>` : empty("Nothing yet", "When people like or reply to your posts, or follow you, it shows up here.")}`,
+    html: `${pageHead("Notifications", "")}
+      ${notes.length ? `<ul class="note-list">${items}</ul>` : empty("All quiet", "Likes, replies, mentions and new followers turn up here.", "general")}`,
     // Opening the page marks everything shown as read.
     after: async () => {
       const unread = notes.filter((n) => !n.read);
@@ -1152,16 +2317,19 @@ async function renderNotifications() {
   };
 }
 
+// Stands in for someone who has deleted their account.
+const GONE = { displayName: "Deleted account", username: "" };
+
 /* ─── DMs ─────────────────────────────────────────────────────────────── */
 function conversationListHTML() {
-  if (!conversations.length) return `<p class="dm-list-empty">No conversations yet.</p>`;
+  const shown = conversations.filter((c) => !blocked.has(otherMemberId(c)));
+  if (!shown.length) return `<p class="dm-list-empty">No conversations yet.</p>`;
   const { arg } = currentRoute();
-  return conversations.map((c) => {
-    const other = profiles.get(otherMemberId(c));
-    if (!other) return "";
+  return shown.map((c) => {
+    const other = profiles.get(otherMemberId(c)) || { ...GONE, id: otherMemberId(c), username: "~" + otherMemberId(c) };
     const last = c.lastMessage;
     const preview = last ? (last.senderId === me.id ? "You: " : "") + last.body : "";
-    const unread = isUnread(c);
+    const unread = isUnread(c) && !muted.has(other.id);
     return `<a class="dm-item${arg === other.username ? " active" : ""}${unread ? " unread" : ""}" href="#/dms/${encodeURIComponent(other.username)}">
       ${avatar(other)}
       <span class="dm-item-text">
@@ -1185,20 +2353,21 @@ async function renderDMs(username) {
     const snap = await getDocs(query(collection(db, "follows"), where("followingId", "==", me.id), limit(50)));
     const ids = snap.docs.map((d) => d.data().followerId);
     await loadProfiles(ids);
-    const people = ids.map((id) => profiles.get(id)).filter(Boolean);
+    const people = ids.map((id) => profiles.get(id)).filter((p) => p && !blocked.has(p.id));
     return `<div class="dm-layout">${listPane}
       <section class="dm-pane dm-start">
-        <h2>Start a conversation</h2>
-        <p class="muted">You can message people who follow you. Once a conversation starts, you can both reply.</p>
+        <h2>Say hello</h2>
+        <p class="muted">You can write first to anyone who follows you. After that, it goes both ways.</p>
         ${people.length
           ? `<ul class="dm-people">${people.map((p) => `<li><a href="#/dms/${encodeURIComponent(p.username)}">${avatar(p, "sm")}<strong>${escapeHTML(p.displayName)}</strong><span>@${escapeHTML(p.username)}</span></a></li>`).join("")}</ul>`
-          : `<p class="dm-none">No one follows you yet. When someone does, you can message them here.</p>`}
+          : `<p class="dm-none">Nobody follows you yet. When someone does, you'll find them here.</p>`}
       </section></div>`;
   }
 
-  const other = await profileByUsername(username);
+  // "~<id>" is a conversation with an account that has been deleted.
+  const other = username.startsWith("~") ? { ...GONE, id: username.slice(1), gone: true } : await profileByUsername(username);
   if (!other || other.id === me.id) {
-    return `<div class="dm-layout">${listPane}<section class="dm-pane">${empty("No one here", `There's no one on RUNE called @${escapeHTML(username)}.`)}</section></div>`;
+    return `<div class="dm-layout">${listPane}<section class="dm-pane">${empty("Nobody by that name", `There's no @${escapeHTML(username)} on RUNE.`)}</section></div>`;
   }
   const { doc, getDoc, db } = fb;
   const cid = conversationId(me.id, other.id);
@@ -1206,22 +2375,24 @@ async function renderDMs(username) {
     getDoc(doc(db, "conversations", cid)),
     getDoc(doc(db, "follows", `${other.id}_${me.id}`))
   ]);
-  const canWrite = conv.exists() || followsMe.exists();
+  const isBlocked = blocked.has(other.id);
+  const canWrite = !isBlocked && !other.gone && (conv.exists() || followsMe.exists());
   const profileLink = `#/u/${encodeURIComponent(other.username)}`;
 
   const html = `<div class="dm-layout thread-open">${listPane}
     <section class="dm-pane dm-thread" aria-label="Conversation with ${escapeHTML(other.displayName)}">
       <header class="dm-thread-head">
-        <a class="dm-back" href="#/dms" aria-label="All conversations">←</a>
-        <a href="${profileLink}" class="dm-thread-who">${avatar(other)}<span><strong>${escapeHTML(other.displayName)}</strong><small>@${escapeHTML(other.username)}</small></span></a>
+        <a class="dm-back" href="#/dms" aria-label="All conversations" title="All conversations">${icon("back")}</a>
+        ${other.gone ? `<span class="dm-thread-who">${avatar(other)}<strong>Deleted account</strong></span>` : `<a href="${profileLink}" class="dm-thread-who">${avatar(other)}<span><strong>${escapeHTML(other.displayName)}</strong><small>@${escapeHTML(other.username)}</small></span></a>`}
+        <button class="icon-button" ${other.gone ? "hidden " : ""}data-menu="person/${other.id}" aria-haspopup="menu" aria-label="More for @${escapeHTML(other.username)}" title="More">${icon("more")}</button>
       </header>
-      <div class="dm-messages" id="dm-messages" aria-live="polite">${conv.exists() ? loading() : `<p class="dm-hello">${canWrite ? `This is the start of your conversation with ${escapeHTML(other.displayName)}.` : ""}</p>`}</div>
+      <div class="dm-messages" id="dm-messages" aria-live="polite">${conv.exists() ? loading() : `<p class="dm-hello">${canWrite ? `You and ${escapeHTML(other.displayName)}, from the beginning.` : ""}</p>`}</div>
       ${canWrite
         ? `<form class="dm-composer" id="dm-composer" data-to="${other.id}">
-            <textarea id="dm-text" rows="1" maxlength="2000" placeholder="Write a message…" aria-label="Write a message"></textarea>
-            <button class="primary" type="submit" aria-label="Send">${icon("send")}</button>
+            <textarea id="dm-text" rows="1" maxlength="2000" placeholder="Write to ${escapeHTML(other.displayName)}" aria-label="Write a message"></textarea>
+            <button class="primary" type="submit" aria-label="Send" title="Send">${icon("send")}</button>
           </form>`
-        : `<p class="dm-locked">You can message @${escapeHTML(other.username)} once they follow you.</p>`}
+        : `<p class="dm-locked">${other.gone ? "This account has been deleted." : isBlocked ? `You've blocked @${escapeHTML(other.username)}. <button class="text-button" data-safety="unblock/${other.id}">Unblock</button>` : `You can write to @${escapeHTML(other.username)} once they follow you.`}</p>`}
     </section></div>`;
 
   return {
@@ -1252,10 +2423,10 @@ function watchThread(cid, other, token) {
         prev = m;
         return `${day ? `<p class="dm-day">${when.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</p>` : ""}
           <div class="dm-msg${mine ? " mine" : ""}${grouped && !day ? " grouped" : ""}">
-            <p>${escapeHTML(m.body)}</p>
+            <p>${richText(m.body)}</p>
             <time datetime="${when.toISOString()}" title="${when.toLocaleString()}">${when.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</time>
           </div>`;
-      }).join("") || `<p class="dm-hello">This is the start of your conversation with ${escapeHTML(other.displayName)}.</p>`;
+      }).join("") || `<p class="dm-hello">You and ${escapeHTML(other.displayName)}, from the beginning.</p>`;
       if (atBottom || msgs.at(-1)?.senderId === me.id || !box.dataset.scrolled) {
         box.scrollTop = box.scrollHeight;
         box.dataset.scrolled = "1";
@@ -1267,7 +2438,7 @@ function watchThread(cid, other, token) {
     (e) => {
       console.error(e);
       const box = $("#dm-messages");
-      if (box) box.innerHTML = `<p class="dm-hello">Messages couldn't be loaded.</p>`;
+      if (box) box.innerHTML = `<p class="dm-hello">The messages didn't load. Reload to try again.</p>`;
     }
   ));
 }
@@ -1281,12 +2452,17 @@ async function sendMessage(form) {
   const cid = conversationId(me.id, otherId);
   const convRef = doc(db, "conversations", cid);
   const btn = form.querySelector("[type=submit]");
+  if (btn.disabled) return; // Enter was pressed while the last one was sending
   btn.disabled = true;
   try {
+    checkMayAct();
     const existed = (await getDoc(convRef)).exists();
+    const msgRef = doc(collection(convRef, "messages"));
+    const addTurn = await takeTurn("message", msgRef.id);
     const lastMessage = { body, senderId: me.id, at: serverTimestamp() };
     const batch = writeBatch(db);
-    batch.set(doc(collection(convRef, "messages")), { senderId: me.id, body, createdAt: serverTimestamp() });
+    batch.set(msgRef, { senderId: me.id, body, createdAt: serverTimestamp() });
+    addTurn(batch);
     if (existed) batch.update(convRef, { lastMessage, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
     else batch.set(convRef, { members: [me.id, otherId].sort(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastMessage, readAt: { [me.id]: serverTimestamp() } });
     await batch.commit();
@@ -1297,7 +2473,7 @@ async function sendMessage(form) {
       watchThread(cid, other, renderToken);
     }
   } catch (e) {
-    fail(e, "Your message couldn't be sent.");
+    fail(e, "That message didn't send.");
   } finally {
     btn.disabled = false;
     text.focus();
@@ -1305,20 +2481,53 @@ async function sendMessage(form) {
 }
 
 /* ─── Events (delegated once on the page container) ───────────────────── */
-const page = $("#page-content");
+const page = $("#app"); // covers the page, the side rail and the dialogs
 
 page.addEventListener("click", (e) => {
+  const photo = e.target.closest("[data-photo]");
+  if (photo && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    const [postId, i] = photo.dataset.photo.split("/");
+    if (openViewer(postId, Number(i))) e.preventDefault();
+    return;
+  }
   const t = e.target.closest("button");
   if (!t || t.disabled) return;
   const d = t.dataset;
   if ("historyBack" in d) history.length > 1 ? history.back() : go("/");
   else if (d.feed) { feedMode = d.feed; renderPage(); }
   else if (d.profileTab) { profileTab = d.profileTab; renderPage(); }
+  else if ("compose" in d) {
+    const { section, arg } = currentRoute();
+    openComposer({ channelId: d.compose || (section === "c" && channels.some((c) => c.id === arg) ? arg : "") });
+  }
+  else if (d.quote) openComposer({ quoteId: d.quote, channelId: postCache.get(d.quote)?.channelId });
+  else if ("removeQuote" in d) { pendingQuote = ""; renderComposerQuote(); }
+  else if (d.save) toggleSave(t);
+  else if (d.older) showOlder(t);
+  else if ("refresh" in d) { renderPage(); window.scrollTo(0, 0); }
+  else if (d.dropFollower) dropFollower(t);
+  else if (d.replyTo) {
+    const input = t.closest(".comment-area").querySelector(".comment-form input");
+    const at = `@${d.replyTo} `;
+    if (!input.value.includes(at)) input.value = at + input.value;
+    input.focus();
+  }
+  else if ("composeClip" in d) openComposer({ clipsOnly: true });
+  else if ("closeDialog" in d) { if (!t.closest(".busy")) t.closest("dialog").close(); }
+  else if (d.photoStep) { showPhoto(Number(d.photoStep)); $(`#viewer [data-photo-step="${d.photoStep}"]`).focus(); }
+  else if (d.wall) { wallFilter = d.wall; $("#wall-box").innerHTML = wallHTML(); $(`[data-wall="${d.wall}"]`).focus(); }
+  else if (d.copyLink) copyLink(d.copyLink);
   else if (d.like) toggleLike(t);
   else if (d.join) toggleJoin(t);
   else if (d.follow) toggleFollow(t);
-  else if (d.deletePost) { if (confirmed(t)) deletePost(t); }
-  else if (d.deleteComment) { if (confirmed(t, "Delete?")) deleteComment(t); }
+  else if (d.menu) openMenu(t);
+  else if (d.menuItem) runMenuItem(t);
+  else if (d.safety) setSafety(...d.safety.split("/"), t);
+  else if (d.mod) moderate(t);
+  else if (d.verify) {
+    t.disabled = true;
+    (d.verify === "send" ? sendVerification() : checkVerified()).finally(() => (t.disabled = false));
+  }
   else if (d.removeMedia) {
     const [m] = pendingMedia.splice(Number(d.removeMedia), 1);
     if (m) URL.revokeObjectURL(m.url);
@@ -1327,18 +2536,24 @@ page.addEventListener("click", (e) => {
   }
   else if (d.expand) {
     const clamped = t.previousElementSibling.classList.toggle("clamped");
-    t.textContent = clamped ? "Continue reading" : "Show less";
+    t.textContent = clamped ? "Read the rest" : "Fold it up";
   } else if (d.commentToggle) {
     const area = $("#comments-" + d.commentToggle);
-    const open = !area.classList.toggle("hidden");
-    t.setAttribute("aria-expanded", String(open));
-    if (open) { loadComments(d.commentToggle); area.querySelector("input").focus(); }
+    if (area.classList.contains("hidden")) { openComments(d.commentToggle); area.querySelector("input").focus(); }
+    else { area.classList.add("hidden"); t.setAttribute("aria-expanded", "false"); }
   } else if (t.id === "avatar-remove") {
     pendingAvatar = "";
     $("#avatar-preview").innerHTML = avatar({ displayName: $("#edit-name").value || me.displayName }, "lg");
     t.hidden = true;
+  } else if (t.id === "settings-reset") {
+    t.disabled = true;
+    sendReset(me.email)
+      .then(() => toast(`A link is on its way to ${me.email}`), (e) => fail(e, "The email didn't send. Try again."))
+      .finally(() => (t.disabled = false));
+  } else if (t.id === "settings-delete") {
+    openDeleteAccount();
   } else if (t.id === "settings-logout") {
-    fb.signOut(fb.auth).catch((err) => fail(err, "Couldn't log out. Try again."));
+    fb.signOut(fb.auth).catch((err) => fail(err, "You're still logged in. Try again."));
   }
 });
 
@@ -1348,6 +2563,9 @@ page.addEventListener("change", async (e) => {
     e.target.value = "";
     return addMedia(files);
   }
+  if (e.target.name === "theme") return setTheme(e.target.value);
+  if (e.target.id === "post-channel") return keepDraft();
+  if (e.target.id === "shortcuts-toggle") return setShortcuts(e.target.checked);
   if (e.target.id !== "avatar-input") return;
   const file = e.target.files[0];
   e.target.value = "";
@@ -1359,7 +2577,7 @@ page.addEventListener("change", async (e) => {
     $("#profile-error").textContent = "";
   } catch (err) {
     console.error(err);
-    $("#profile-error").textContent = err.message || "That image couldn't be used.";
+    $("#profile-error").textContent = /^(Pictures|That)/.test(err.message) ? err.message : "That picture won't open. Try another.";
   }
 });
 
@@ -1379,8 +2597,12 @@ page.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const btn = f.querySelector("[type=submit]");
-  const { doc, collection, addDoc, writeBatch, serverTimestamp, increment, db } = fb;
+  const { doc, collection, writeBatch, serverTimestamp, increment, db } = fb;
 
+  if (f.id === "rail-search") {
+    pendingSearch = f.querySelector("input").value.trim();
+    return pendingSearch ? go("/explore") : undefined;
+  }
   if (f.id === "profile-form") return saveProfile(f);
   if (f.id === "dm-composer") return sendMessage(f);
 
@@ -1389,22 +2611,26 @@ page.addEventListener("submit", async (e) => {
     const body = text.value.trim();
     const items = [...pendingMedia];
     const clipsOnly = "clipsOnly" in f.dataset;
-    if (clipsOnly && !items.length) return composerError("Choose a video for your clip.");
+    if (clipsOnly && !items.length) return composerError("Choose a video first.");
     if (!body && !items.length) return text.focus();
     composerError();
     btn.disabled = true;
     f.classList.add("busy");
     const uploaded = [];
+    const ref = doc(collection(db, "posts"));
     try {
+      checkMayAct();
+      if (items.length) await takeTurn("post", ref.id, body); // find out before uploading anything
       // Upload files one at a time, showing overall progress on the button.
       const total = items.reduce((s, m) => s + m.blob.size, 0);
       let done = 0;
       for (const m of items) {
-        const key = await uploadFile(m, (frac) => {
+        const file = await uploadFile(m, (frac) => {
           btn.textContent = `Uploading ${Math.min(99, Math.round(((done + frac * m.blob.size) / total) * 100))}%`;
         });
         done += m.blob.size;
-        uploaded.push({ key, type: m.kind, w: m.w, h: m.h });
+        if (m.alt?.trim()) file.alt = m.alt.trim();
+        uploaded.push(file);
       }
       if (items.length) btn.textContent = "Publishing…";
       const post = {
@@ -1414,17 +2640,32 @@ page.addEventListener("submit", async (e) => {
       };
       if (uploaded.length) {
         post.media = uploaded;
+        post.mediaIds = uploaded.map((m) => m.id); // lets the Worker check that a file is in use
         post.kind = uploaded[0].type === "video" ? "clip" : "photo";
       }
-      await addDoc(collection(db, "posts"), post);
-      pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
-      pendingMedia = [];
+      const tags = tagsIn(body);
+      if (tags.length) post.tags = tags;
+      const quoteId = pendingQuote;
+      if (quoteId) post.quoteId = quoteId;
+      const addTurn = await takeTurn("post", ref.id, body);
+      const batch = writeBatch(db);
+      batch.set(ref, post);
+      addTurn(batch);
+      await batch.commit();
+      const quotedAuthor = quoteId && quoted.get(quoteId)?.authorId;
+      discardDraft();
+      if (!clipsOnly) forgetDraft();
+      tellPeople(body, { postId: ref.id, quotedAuthor });
       toast(post.kind === "clip" ? "Clip published" : "Post published");
-      renderPage();
+      // Show it, unless that would interrupt something like a half-written message.
+      if (["home", "explore", "c", "u", "clips"].includes(currentRoute().section)) { renderPage(); window.scrollTo(0, 0); }
     } catch (err) {
-      deleteMedia(uploaded.map((u) => u.key));
+      deleteMedia(uploaded);
       if (err instanceof Error && !err.code) composerError(err.message);
-      else fail(err, "Your post couldn't be published.");
+      else {
+        console.error(err);
+        composerError(isNetworkError(err) ? OFFLINE_MSG : "RUNE didn't accept that post. Nothing is lost; try again in a moment.");
+      }
       btn.disabled = false;
       btn.textContent = "Publish";
       f.classList.remove("busy");
@@ -1434,13 +2675,17 @@ page.addEventListener("submit", async (e) => {
     const input = f.querySelector("input");
     const body = input.value.trim();
     if (!body) return;
+    if (btn.disabled) return;
     btn.disabled = true;
     try {
+      checkMayAct();
       const ref = doc(collection(db, "posts", postId, "comments"));
+      const addTurn = await takeTurn("reply", ref.id, body);
       const postAuthor = f.closest(".post")?.dataset.author;
       const batch = writeBatch(db);
       batch.set(ref, { authorId: me.id, authorUsername: me.username, authorName: me.displayName, body, createdAt: serverTimestamp() });
       batch.update(doc(db, "posts", postId), { commentCount: increment(1), lastCommentId: ref.id });
+      addTurn(batch);
       if (postAuthor && postAuthor !== me.id) {
         batch.set(doc(db, "notifications", `comment_${ref.id}`), {
           type: "comment", actorId: me.id, recipientId: postAuthor, postId, commentId: ref.id, read: false, createdAt: serverTimestamp()
@@ -1448,10 +2693,11 @@ page.addEventListener("submit", async (e) => {
       }
       await batch.commit();
       input.value = "";
+      tellPeople(body, { postId, commentId: ref.id, told: [postAuthor] });
       bumpCommentCount(postId, 1);
       loadComments(postId);
     } catch (err) {
-      fail(err, "Your reply couldn't be posted.");
+      fail(err, "That reply didn't go through.");
     } finally {
       btn.disabled = false;
     }
@@ -1461,11 +2707,15 @@ page.addEventListener("submit", async (e) => {
 let searchTimer;
 page.addEventListener("input", (e) => {
   const t = e.target;
+  if (t.dataset.alt) { pendingMedia[Number(t.dataset.alt)].alt = t.value; return; }
   if (t.id === "post-text") {
+    if (!("clipsOnly" in $("#composer").dataset)) keepDraft();
     t.style.height = "auto";
-    t.style.height = Math.min(t.scrollHeight, 480) + "px";
+    t.style.height = Math.min(t.scrollHeight, innerHeight * 0.5) + "px";
     const left = 5000 - t.value.length;
-    $("#char-count").textContent = left < 500 ? `${left} characters left` : "Ctrl + Enter to publish";
+    const long = t.value.length > LONG_POST;
+    $("#composer").classList.toggle("long", long);
+    $("#char-count").textContent = left < 500 ? `${left} characters left` : long ? `Long post, ${readingTime(t.value)}` : "";
     $("#char-count").classList.toggle("warn", left < 500);
   } else if (t.id === "dm-text") {
     t.style.height = "auto";
@@ -1476,8 +2726,8 @@ page.addEventListener("input", (e) => {
     const q = t.value.toLowerCase();
     const list = channels.filter((c) => (c.name + " " + c.description).toLowerCase().includes(q));
     $("#channel-list").innerHTML = list.length
-      ? list.map(channelRow).join("")
-      : `<li class="no-results">No channels match “${escapeHTML(t.value)}”.</li>`;
+      ? list.map(channelBlock).join("")
+      : `<p class="no-results">No channel called “${escapeHTML(t.value)}”.</p>`;
   } else if (t.id === "explore-search") {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => runExploreSearch(t.value.trim()), 250);
@@ -1485,21 +2735,95 @@ page.addEventListener("input", (e) => {
 });
 
 /* ─── Actions ─────────────────────────────────────────────────────────── */
+// The copies of a post kept for menus, redrawing and search. (Often the same object.)
+const cachedPosts = (id) => new Set([postCache.get(id), exploreCache?.find((p) => p.id === id)].filter(Boolean));
+
+// Tells the people named in a text, and the author of a quoted post. Sent after
+// the post itself, so one that's refused (say, by a block) doesn't stop it.
+async function tellPeople(body, { postId, commentId = "", quotedAuthor = "", told = [] }) {
+  const { doc, setDoc, serverTimestamp, db } = fb;
+  const done = new Set([me.id, ...told]);
+  const send = (id, notice) => setDoc(doc(db, "notifications", id), { ...notice, actorId: me.id, postId, read: false, createdAt: serverTimestamp() }).catch(() => {});
+  if (quotedAuthor && !done.has(quotedAuthor)) {
+    done.add(quotedAuthor);
+    await send(`quote_${postId}`, { type: "quote", recipientId: quotedAuthor });
+  }
+  for (const name of namesIn(body)) {
+    const person = await profileByUsername(name).catch(() => null);
+    if (!person || done.has(person.id)) continue;
+    done.add(person.id);
+    await send(`mention_${commentId || postId}_${person.id}`, { type: "mention", recipientId: person.id, ...(commentId && { commentId }) });
+  }
+}
+
+function openEditor(id) {
+  const p = postCache.get(id);
+  openSheet({
+    title: "Edit post", submit: "Save changes",
+    intro: "It will be marked as edited. Likes and replies stay.",
+    fields: `<label for="edit-body" class="visually-hidden">Your post</label><textarea id="edit-body" name="body" rows="9" maxlength="5000">${escapeHTML(p.body)}</textarea>`,
+    run: async (form) => {
+      const body = form.body.replace(/\r\n/g, "\n").trim();
+      if (!body && !p.kind) throw new Notice("A post needs some words. To take it down, delete it.");
+      if (body === p.body) return;
+      checkMayAct();
+      const change = { body, tags: tagsIn(body) };
+      await fb.updateDoc(fb.doc(fb.db, "posts", id), { ...change, editedAt: fb.serverTimestamp() });
+      const now = new Date();
+      cachedPosts(id).forEach((c) => Object.assign(c, change, { editedAt: { toDate: () => now } }));
+      tellPeople(body, { postId: id });
+      redrawPost(id);
+      toast("Changes saved");
+    }
+  });
+}
+
 function bumpCommentCount(postId, by) {
-  const label = $(`[data-comment-toggle="${postId}"] span`);
-  if (label) label.textContent = plural(Math.max(0, parseInt(label.textContent, 10) + by), "comment");
-  const cached = exploreCache?.find((p) => p.id === postId);
-  if (cached) cached.commentCount += by;
+  const btn = $(`[data-comment-toggle="${postId}"]`);
+  if (btn) setCount(btn, Number(btn.dataset.count) + by, "reply");
+  cachedPosts(postId).forEach((p) => (p.commentCount += by));
+}
+
+function openComments(postId) {
+  const area = $("#comments-" + postId);
+  if (!area) return;
+  area.classList.remove("hidden");
+  $(`[data-comment-toggle="${postId}"]`).setAttribute("aria-expanded", "true");
+  loadComments(postId);
+}
+
+async function copyLink(postId) {
+  const url = `${location.origin}${location.pathname}#/p/${postId}`;
+  if (navigator.share && matchMedia("(pointer: coarse)").matches) return navigator.share({ url }).catch(() => {}); // closing the share sheet isn't an error
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("Link copied");
+  } catch (e) {
+    fail(e, "Your browser wouldn't copy the link.");
+  }
 }
 
 async function toggleLike(btn) {
+  if (btn.dataset.busy) return;
+  if (!btn.classList.contains("liked")) {
+    try { checkMayAct(); } catch (e) { return fail(e); }
+  }
   const { doc, writeBatch, serverTimestamp, increment, db } = fb;
   const postId = btn.dataset.like;
   const wasLiked = btn.classList.contains("liked");
   const likeRef = doc(db, "likes", `${postId}_${me.id}`);
   const postAuthor = btn.closest(".post")?.dataset.author;
   const notifyRef = postAuthor && postAuthor !== me.id ? doc(db, "notifications", `like_${postId}_${me.id}`) : null;
-  btn.disabled = true;
+  // Show the result straight away, and put it back if the write fails.
+  const before = Number(btn.dataset.count);
+  const show = (liked, count) => {
+    btn.classList.toggle("liked", liked);
+    btn.classList.toggle("just-liked", liked && !wasLiked);
+    btn.setAttribute("aria-pressed", String(liked));
+    setCount(btn, count, "like");
+  };
+  btn.dataset.busy = "1";
+  show(!wasLiked, before + (wasLiked ? -1 : 1));
   try {
     // The like and the counter change are one write; the rules check they match.
     const write = async (withNotice) => {
@@ -1517,55 +2841,64 @@ async function toggleLike(btn) {
       // If an old notice for this like still exists, like without a new one.
       await write(!!notifyRef).catch((e) => (notifyRef && e.code === "permission-denied" ? write(false) : Promise.reject(e)));
     }
-    const label = btn.querySelector("span");
-    label.textContent = plural(parseInt(label.textContent, 10) + (wasLiked ? -1 : 1), "like");
-    btn.classList.toggle("liked", !wasLiked);
-    btn.setAttribute("aria-pressed", String(!wasLiked));
-    const cached = exploreCache?.find((p) => p.id === postId);
-    if (cached) { cached.liked = !wasLiked; cached.likeCount += wasLiked ? -1 : 1; }
+    cachedPosts(postId).forEach((p) => { p.liked = !wasLiked; p.likeCount += wasLiked ? -1 : 1; });
   } catch (err) {
+    show(wasLiked, before);
     fail(err, "That didn't go through. Try again.");
   } finally {
-    btn.disabled = false;
+    delete btn.dataset.busy;
   }
 }
 
-async function deletePost(btn) {
-  const postId = btn.dataset.deletePost;
-  btn.disabled = true;
+async function deletePost(postId) {
   try {
     await fb.deleteDoc(fb.doc(fb.db, "posts", postId));
-    deleteMedia(validMedia(postCache.get(postId) || {}).map((m) => m.key));
-    const article = btn.closest(".post");
-    article.classList.add("removing");
-    setTimeout(() => article.remove(), 180);
-    if (exploreCache) exploreCache = exploreCache.filter((p) => p.id !== postId);
+    deleteMedia(validMedia(postCache.get(postId) || {}));
+    dropPost(postId);
+    quoted.set(postId, null);
+    if (me.pinned === postId) fb.updateDoc(fb.doc(fb.db, "users", me.id), { pinned: "" }).then(() => (me.pinned = ""), console.error);
     toast("Post deleted");
   } catch (err) {
-    btn.disabled = false;
-    fail(err, "That post couldn't be deleted.");
+    fail(err, "That post is still there. Try again.");
   }
 }
 
-async function deleteComment(btn) {
-  const [postId, commentId] = btn.dataset.deleteComment.split("/");
+// Takes a post off the page once it's gone.
+function dropPost(postId) {
+  $$(`article[data-post="${postId}"]`).forEach((el) => {
+    el.classList.add("removing");
+    setTimeout(() => el.remove(), 180);
+  });
+  if (exploreCache) exploreCache = exploreCache.filter((p) => p.id !== postId);
+  clipOrder = clipOrder.filter((id) => id !== postId);
+  const { section, arg } = currentRoute();
+  if (arg === postId) go(section === "clips" ? "/clips" : "/");
+}
+
+async function deleteComment(commentId) {
+  const { postId } = commentCache.get(commentId);
   const { doc, writeBatch, increment, db } = fb;
-  btn.disabled = true;
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, "posts", postId, "comments", commentId));
     batch.update(doc(db, "posts", postId), { commentCount: increment(-1), lastRemovedCommentId: commentId });
     await batch.commit();
-    const postAuthor = btn.closest(".post")?.dataset.author;
+    const postAuthor = postCache.get(postId)?.authorId;
     if (postAuthor && postAuthor !== me.id) fb.deleteDoc(doc(db, "notifications", `comment_${commentId}`)).catch(() => {});
-    btn.closest(".comment").remove();
-    bumpCommentCount(postId, -1);
-    const list = $(`#comments-${postId} .comment-list`);
-    if (list && !list.querySelector(".comment")) list.innerHTML = `<p class="muted">No replies yet.</p>`;
+    dropComment(commentId);
+    toast("Reply deleted");
   } catch (err) {
-    btn.disabled = false;
-    fail(err, "That reply couldn't be deleted.");
+    fail(err, "That reply is still there. Try again.");
   }
+}
+
+const NO_REPLIES = `<p class="muted">No replies yet.</p>`;
+function dropComment(commentId) {
+  const { postId } = commentCache.get(commentId);
+  $(`[data-comment-id="${commentId}"]`)?.remove();
+  bumpCommentCount(postId, -1);
+  const list = $(`#comments-${postId} .comment-list`);
+  if (list && !list.querySelector(".comment")) list.innerHTML = NO_REPLIES;
 }
 
 async function loadComments(postId) {
@@ -1575,28 +2908,30 @@ async function loadComments(postId) {
   const { collection, query, orderBy, getDocs, db } = fb;
   try {
     const snap = await getDocs(query(collection(db, "posts", postId, "comments"), orderBy("createdAt")));
-    const comments = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const comments = snap.docs.map((d) => ({ id: d.id, postId, ...d.data() })).filter((c) => !isHidden(c.authorId));
+    comments.forEach((c) => commentCache.set(c.id, c));
     await loadProfiles(comments.map((c) => c.authorId));
     list.innerHTML = comments.length
       ? comments.map((c) => {
           const a = profiles.get(c.authorId) || { displayName: c.authorName, username: c.authorUsername };
           const when = toDate(c.createdAt);
           const link = `#/u/${encodeURIComponent(a.username)}`;
-          return `<div class="comment">
+          return `<div class="comment" data-comment-id="${c.id}">
             <a href="${link}" tabindex="-1" aria-hidden="true">${avatar(a, "sm")}</a>
             <div class="comment-body">
               <div class="comment-meta"><a href="${link}" class="author-link"><strong>${escapeHTML(a.displayName)}</strong></a>
                 <time datetime="${when.toISOString()}">${timeAgo(when)}</time>
-                ${c.authorId === me.id ? `<button class="comment-delete" data-delete-comment="${postId}/${c.id}" aria-label="Delete reply">${icon("trash")}</button>` : ""}
+                <button class="comment-more" data-menu="comment/${c.id}" aria-haspopup="menu" aria-label="More for this reply" title="More">${icon("more")}</button>
               </div>
-              <p>${escapeHTML(c.body)}</p>
+              <p>${richText(c.body)}</p>
+              ${c.authorId === me.id ? "" : `<button class="reply-back" data-reply-to="${escapeHTML(a.username)}">Reply</button>`}
             </div>
           </div>`;
         }).join("")
-      : `<p class="muted">No replies yet.</p>`;
+      : NO_REPLIES;
   } catch (err) {
     console.error(err);
-    list.innerHTML = `<p class="muted">Replies couldn't be loaded.</p>`;
+    list.innerHTML = `<p class="muted">The replies didn't load.</p>`;
   }
 }
 
@@ -1616,11 +2951,20 @@ async function toggleJoin(btn) {
   }
   if (wasJoined) { joined.delete(id); c.members = Math.max(0, c.members - 1); }
   else { joined.add(id); c.members++; }
-  toast(wasJoined ? `Left #${c.name}` : `Joined #${c.name}`);
-  renderPage();
+  toast(wasJoined ? `You've left ${c.name}` : `You've joined ${c.name}`);
+  $$(`.join-button[data-join="${id}"]`).forEach((b) => (b.outerHTML = joinButton(c)));
+  $$(`.start-tile[data-join="${id}"]`).forEach((b) => { b.disabled = false; b.setAttribute("aria-pressed", String(!wasJoined)); });
+  $$(`[data-members="${id}"]`).forEach((el) => (el.textContent = plural(c.members, "member")));
+  renderSideChannels();
 }
 
-async function toggleFollow(btn) {
+// One at a time: each follow has to count on from the one before it.
+let followQueue = Promise.resolve();
+function toggleFollow(btn) {
+  btn.disabled = true;
+  followQueue = followQueue.then(() => me && changeFollow(btn));
+}
+async function changeFollow(btn) {
   const { doc, writeBatch, deleteDoc, serverTimestamp, db } = fb;
   const uid = btn.dataset.follow;
   const was = following.has(uid);
@@ -1632,8 +2976,11 @@ async function toggleFollow(btn) {
       await deleteDoc(ref);
       deleteDoc(notifyRef).catch(() => {}); // it may already be gone
     } else {
+      checkMayAct();
+      const addTurn = await takeTurn("follow", uid);
       const write = async (withNotice) => {
         const batch = writeBatch(db);
+        addTurn(batch);
         batch.set(ref, { followerId: me.id, followingId: uid, createdAt: serverTimestamp() });
         if (withNotice) batch.set(notifyRef, { type: "follow", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
         await batch.commit();
@@ -1651,15 +2998,356 @@ async function toggleFollow(btn) {
       const n = Math.max(0, Number(count.dataset.count) + (was ? -1 : 1));
       count.dataset.count = n;
       count.textContent = n;
-      count.nextSibling.textContent = n === 1 ? " follower " : " followers ";
+      count.nextSibling.textContent = n === 1 ? " follower" : " followers";
     }
     const who = profiles.get(uid);
-    toast(was ? `Unfollowed @${who?.username ?? ""}` : `Following @${who?.username ?? ""}`);
+    toast(was ? `You've stopped following @${who?.username ?? ""}` : `You're following @${who?.username ?? ""}`);
   } catch (err) {
     fail(err, "That didn't go through. Try again.");
   } finally {
     btn.disabled = false;
   }
+}
+
+/* ─── Menus ───────────────────────────────────────────────────────────── */
+// One shared menu. data-menu="post/<id>", "comment/<id>" or "person/<id>".
+let menuItems = [];
+function menuFor(kind, id) {
+  const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : null;
+  const person = kind === "person" ? profiles.get(id) : what && authorOf(what);
+  if (!person) return [];
+  const mine = person.id === me.id;
+  const noun = { post: "post", comment: "reply", person: "account" }[kind];
+  const at = `@${escapeHTML(person.username)}`;
+  const items = [];
+  if (kind === "post") items.push({ icon: "link", label: "Copy link", run: () => copyLink(id) });
+  if (mine) {
+    if (kind === "post") {
+      const pinned = me.pinned === id;
+      items.push(
+        { icon: "pen", label: "Edit post", run: () => openEditor(id) },
+        { icon: "pin", label: pinned ? "Unpin from profile" : "Pin to profile", run: () => setPinned(pinned ? "" : id) }
+      );
+    }
+    if (kind !== "person") items.push({ icon: "trash", label: `Delete ${noun}`, confirm: "Delete it for good", danger: true, run: () => (kind === "post" ? deletePost(id) : deleteComment(id)) });
+    return items;
+  }
+  items.push(
+    { icon: "flag", label: kind === "person" ? `Report ${at}` : `Report this ${noun}`, run: () => openReport(kind, id) },
+    muted.has(person.id) ? { icon: "unmute", label: `Unmute ${at}`, run: () => setSafety("unmute", person.id) } : { icon: "mute", label: `Mute ${at}`, run: () => setSafety("mute", person.id) },
+    blocked.has(person.id) ? { icon: "block", label: `Unblock ${at}`, run: () => setSafety("unblock", person.id) } : { icon: "block", label: `Block ${at}`, confirm: `Yes, block ${at}`, danger: true, run: () => setSafety("block", person.id) }
+  );
+  if (isModerator) {
+    if (kind !== "person") items.push({ icon: "shield", label: `Remove this ${noun}`, danger: true, run: () => openRemoval(kind, id) });
+    items.push({ icon: "shield", label: `Suspend ${at}`, danger: true, run: () => openSuspension(person) });
+  }
+  return items;
+}
+
+function openMenu(btn) {
+  const menu = $("#menu");
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  const [kind, id] = btn.dataset.menu.split("/");
+  menuItems = menuFor(kind, id);
+  if (!menuItems.length) return;
+  menu.innerHTML = menuItems.map((m, i) => `<button role="menuitem" class="${m.danger ? "danger" : ""}" data-menu-item="${i + 1}">${icon(m.icon)}<span>${m.label}</span></button>`).join("");
+  menu.opener = btn;
+  menu.showPopover();
+  placeMenu();
+  menu.firstElementChild.focus({ preventScroll: true });
+}
+// Below the button, or above it if there's no room; never off the side. The
+// menu stays with its button as the page moves, and closes once that's out of sight.
+function placeMenu() {
+  const menu = $("#menu");
+  if (!menu.matches(":popover-open")) return;
+  const b = menu.opener.getBoundingClientRect();
+  if (!menu.opener.isConnected || b.bottom < 0 || b.top > innerHeight) return menu.hidePopover();
+  const width = menu.offsetWidth, height = menu.offsetHeight;
+  const above = b.bottom + height + 12 > innerHeight && b.top > height;
+  menu.style.top = `${above ? b.top - height - 6 : b.bottom + 6}px`;
+  menu.style.left = `${Math.max(8, Math.min(b.right - width, innerWidth - width - 8))}px`;
+}
+function runMenuItem(btn) {
+  const item = menuItems[Number(btn.dataset.menuItem) - 1];
+  if (item.confirm && !confirmed(btn, item.confirm)) return;
+  $("#menu").hidePopover();
+  item.run();
+}
+$("#menu").addEventListener("keydown", (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  const items = $$("#menu button");
+  items[(items.indexOf(document.activeElement) + step + items.length) % items.length].focus();
+});
+$("#menu").addEventListener("beforetoggle", (e) => {
+  if (e.newState === "closed" && $("#menu").contains(document.activeElement)) e.target.opener?.focus({ preventScroll: true });
+});
+window.addEventListener("scroll", placeMenu, { passive: true, capture: true }); // capture: also panes that scroll by themselves
+window.addEventListener("resize", placeMenu);
+
+/* ─── Small forms in a dialog ─────────────────────────────────────────── */
+let sheetAction = null;
+function openSheet({ title, intro = "", fields, submit = "", run, danger = false }) {
+  const dialog = $("#sheet-dialog");
+  sheetAction = run;
+  dialog.innerHTML = `<form id="sheet-form" class="sheet-form">
+    <header class="composer-head"><h2 id="sheet-title">${title}</h2><button type="button" class="icon-button" data-close-sheet aria-label="Close" title="Close">${icon("close")}</button></header>
+    <div class="sheet-body">${intro ? `<p class="muted">${intro}</p>` : ""}${fields}<p class="composer-error" id="sheet-error" role="alert"></p></div>
+    <footer class="composer-footer"><button type="button" class="outline-button" data-close-sheet>${submit ? "Cancel" : "Close"}</button>${submit ? `<button class="primary${danger ? " danger" : ""}" type="submit">${submit}</button>` : ""}</footer>
+  </form>`;
+  dialog.showModal();
+}
+$("#sheet-dialog").addEventListener("click", (e) => {
+  if (e.target.closest("[data-close-sheet]") || e.target.id === "sheet-dialog") $("#sheet-dialog").close();
+});
+$("#sheet-dialog").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target, btn = form.querySelector("[type=submit]");
+  $("#sheet-error").textContent = "";
+  btn.disabled = true;
+  try {
+    await sheetAction(Object.fromEntries(new FormData(form)));
+    $("#sheet-dialog").close();
+  } catch (err) {
+    if (!(err instanceof Notice)) console.error(err);
+    $("#sheet-error").textContent = err instanceof Notice ? err.message : isNetworkError(err) ? OFFLINE_MSG : "That didn't go through. Try again.";
+  } finally {
+    btn.disabled = false;
+  }
+});
+const radios = (name, options) => `<fieldset class="radio-list"><legend class="visually-hidden">Reason</legend>${Object.entries(options).map(([v, label]) => `<label><input type="radio" name="${name}" value="${v}" required><span>${label}</span></label>`).join("")}</fieldset>`;
+
+/* ─── Reporting, blocking, muting ─────────────────────────────────────── */
+function openReport(kind, id) {
+  const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : null;
+  const targetUid = kind === "person" ? id : what.authorId;
+  const person = profiles.get(targetUid) || authorOf(what);
+  const noun = { post: "this post", comment: "this reply", person: `@${escapeHTML(person.username)}` }[kind];
+  openSheet({
+    title: `Report ${noun}`,
+    intro: `A moderator will read it. @${escapeHTML(person.username)} won't be told who sent it.`,
+    fields: `${radios("reason", REASONS)}<label for="report-details">Anything that would help <span class="muted">(optional)</span></label><textarea id="report-details" name="details" rows="3" maxlength="1000"></textarea>`,
+    submit: "Send report",
+    run: async ({ reason, details }) => {
+      const { doc, getDoc, writeBatch, serverTimestamp, db } = fb;
+      if (suspension) throw new Notice("Your account is suspended, so it can't send reports.");
+      const targetType = kind === "person" ? "user" : kind;
+      const ref = doc(db, "reports", `${me.id}_${targetType}_${id}`);
+      // A post may have been edited since it was drawn; the report quotes it as it stands.
+      const excerpt = kind === "post" ? (await getDoc(doc(db, "posts", id))).data()?.body : what?.body || "";
+      if (excerpt === undefined) throw new Notice("That post is already gone.");
+      // Reading a report that doesn't exist is refused, which here means "not sent yet".
+      if (await getDoc(ref).then((d) => d.exists(), () => false)) throw new Notice("You've already reported this. Its progress is in Settings.");
+      const addTurn = await takeTurn("report", ref.id);
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        reporterId: me.id, targetType, targetId: id, targetUid, postId: kind === "post" ? id : what?.postId || "",
+        reason, details: details.trim(), excerpt, status: "open", createdAt: serverTimestamp()
+      });
+      addTurn(batch);
+      await batch.commit();
+      toast("Sent. Thank you for saying something.");
+    }
+  });
+}
+
+async function myReports() {
+  const { collection, query, where, orderBy, limit, getDocs, db } = fb;
+  const snap = await getDocs(query(collection(db, "reports"), where("reporterId", "==", me.id), orderBy("createdAt", "desc"), limit(20)));
+  return snap.docs.map((d) => d.data());
+}
+
+const safetyList = (title, ids, action, label, none) => {
+  const people = [...ids].map((id) => profiles.get(id)).filter(Boolean);
+  return `<h3>${title}</h3>${people.length
+    ? people.map((p) => `<div class="person-row"><a href="#/u/${encodeURIComponent(p.username)}" class="person-link">${avatar(p)}<span><strong>${escapeHTML(p.displayName)}</strong><small>@${escapeHTML(p.username)}</small></span></a><button class="outline-button" data-safety="${action}/${p.id}">${label}</button></div>`).join("")
+    : `<p class="muted">${none}</p>`}`;
+};
+
+// what: "block", "unblock", "mute" or "unmute".
+async function setSafety(what, uid, btn) {
+  const { doc, getDoc, writeBatch, serverTimestamp, db } = fb;
+  const on = !what.startsWith("un");
+  const isBlock = what.endsWith("block");
+  const set = isBlock ? blocked : muted;
+  const name = `@${profiles.get(uid)?.username ?? ""}`;
+  if (btn) btn.disabled = true;
+  try {
+    const batch = writeBatch(db);
+    const ref = doc(db, isBlock ? "blocks" : "mutes", `${me.id}_${uid}`);
+    if (!on) batch.delete(ref);
+    else batch.set(ref, isBlock ? { blockerId: me.id, blockedId: uid, createdAt: serverTimestamp() } : { muterId: me.id, mutedId: uid, createdAt: serverTimestamp() });
+    if (on && isBlock) { // a block ends any follow between the two
+      const theirs = doc(db, "follows", `${uid}_${me.id}`);
+      if (following.has(uid)) batch.delete(doc(db, "follows", `${me.id}_${uid}`));
+      if ((await getDoc(theirs)).exists()) batch.delete(theirs);
+    }
+    await batch.commit();
+    on ? set.add(uid) : set.delete(uid);
+    if (on && isBlock) following.delete(uid);
+    exploreCache = null;
+    updateMessageBadge();
+    toast({ block: `${name} is blocked`, unblock: `${name} is unblocked`, mute: `${name} is muted. They won't know.`, unmute: `${name} is back in your feed` }[what]);
+    renderPage(window.scrollY);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    fail(e, "That didn't go through.");
+  }
+}
+
+/* ─── Moderation ──────────────────────────────────────────────────────── */
+// Every change here is one write with its entry in the log, or the rules refuse
+// it. Posts and replies are moved aside, not destroyed, so each can be undone.
+const ACTIONS = {
+  remove_post: "Removed a post by", restore_post: "Put back a post by", remove_comment: "Removed a reply by", restore_comment: "Put back a reply by",
+  suspend: "Suspended", unsuspend: "Lifted the suspension of", dismiss_report: "Took no action on a report about", reopen_report: "Reopened a report about"
+};
+function logAction(batch, action, { targetId, targetUid, postId = "", reportId = "", reason }) {
+  const { doc, collection, serverTimestamp, db } = fb;
+  if (!reason?.trim()) throw new Notice("Give a reason. It goes in the log.");
+  const ref = doc(collection(db, "modActions"));
+  batch.set(ref, { modId: me.id, action, targetId, targetUid, postId, reportId, reason: reason.trim(), at: serverTimestamp() });
+  if (reportId) batch.update(doc(db, "reports", reportId), { status: action === "dismiss_report" ? "dismissed" : action === "reopen_report" ? "open" : "actioned", actionId: ref.id });
+  return ref.id;
+}
+
+async function removeContent(kind, id, postId, reason, reportId = "") {
+  const { doc, getDoc, writeBatch, increment, serverTimestamp, db } = fb;
+  const isPost = kind === "post";
+  const ref = isPost ? doc(db, "posts", id) : doc(db, "posts", postId, "comments", id);
+  const data = (await getDoc(ref)).data();
+  // A reply whose post has been deleted isn't shown anywhere, so it counts as gone.
+  if (!data || (!isPost && !(await getDoc(doc(db, "posts", postId))).exists())) throw new Notice("It's already gone. Close the report without action instead.");
+  const batch = writeBatch(db);
+  const actionId = logAction(batch, isPost ? "remove_post" : "remove_comment", { targetId: id, targetUid: data.authorId, postId, reportId, reason });
+  const copy = { authorId: data.authorId, status: "removed", actionId, at: serverTimestamp() };
+  if (isPost) batch.set(doc(db, "removedPosts", id), { ...copy, post: data, mediaIds: data.mediaIds || [] });
+  else {
+    batch.set(doc(db, "removedComments", id), { ...copy, comment: data, postId });
+    batch.update(doc(db, "posts", postId), { commentCount: increment(-1), lastRemovedCommentId: id });
+  }
+  batch.delete(ref);
+  await batch.commit();
+}
+
+async function restoreContent(kind, id, reason) {
+  const { doc, getDoc, writeBatch, increment, serverTimestamp, db } = fb;
+  const isPost = kind === "post";
+  const keptRef = doc(db, isPost ? "removedPosts" : "removedComments", id);
+  const kept = (await getDoc(keptRef)).data();
+  const batch = writeBatch(db);
+  const postId = isPost ? id : kept.postId;
+  if (!isPost && !(await getDoc(doc(db, "posts", postId))).exists()) throw new Notice("The post it replied to is gone, so it can't go back.");
+  const actionId = logAction(batch, isPost ? "restore_post" : "restore_comment", { targetId: id, targetUid: kept.authorId, postId, reason });
+  batch.update(keptRef, { status: "restored", actionId, at: serverTimestamp() });
+  if (isPost) batch.set(doc(db, "posts", id), kept.post);
+  else {
+    batch.set(doc(db, "posts", postId, "comments", id), kept.comment);
+    batch.update(doc(db, "posts", postId), { commentCount: increment(1), lastCommentId: id });
+  }
+  await batch.commit();
+}
+
+async function setSuspension(uid, days, reason, reportId = "") { // days: a number, "forever", or 0 to lift
+  const { doc, writeBatch, serverTimestamp, db } = fb;
+  const batch = writeBatch(db);
+  const actionId = logAction(batch, days ? "suspend" : "unsuspend", { targetId: uid, targetUid: uid, reportId, reason });
+  batch.set(doc(db, "suspensions", uid), { active: !!days, until: Number(days) ? new Date(Date.now() + days * 86400000) : null, reason: reason.trim(), actionId, at: serverTimestamp() });
+  await batch.commit();
+}
+
+const reasonField = `<label for="mod-reason">Reason</label><textarea id="mod-reason" name="reason" rows="3" maxlength="500" required placeholder="Which guideline, and why"></textarea>`;
+function openRemoval(kind, id, { postId = "", reportId = "" } = {}) {
+  const noun = kind === "post" ? "post" : "reply";
+  openSheet({
+    title: `Remove this ${noun}`, intro: "It disappears from RUNE, and a copy is kept so it can be put back.", fields: reasonField, submit: `Remove ${noun}`,
+    run: async ({ reason }) => {
+      await removeContent(kind, id, kind === "post" ? id : postId || commentCache.get(id).postId, reason, reportId);
+      toast(`The ${noun} is off RUNE`);
+      if (currentRoute().section === "moderation") renderPage();
+      else kind === "post" ? dropPost(id) : dropComment(id);
+    }
+  });
+}
+function openSuspension(person, reportId = "") {
+  openSheet({
+    title: `Suspend @${escapeHTML(person.username)}`, intro: "They can still read, and will see your reason. You can lift this at any time.",
+    fields: `<label for="mod-days">For how long</label><select id="mod-days" name="days"><option value="1">A day</option><option value="7" selected>A week</option><option value="30">30 days</option><option value="forever">Until it's lifted</option></select>${reasonField}`, submit: "Suspend",
+    run: async ({ days, reason }) => {
+      await setSuspension(person.id, days === "forever" ? days : Number(days), reason, reportId);
+      toast(`@${person.username} is suspended`);
+      if (currentRoute().section === "moderation") renderPage();
+    }
+  });
+}
+
+// Buttons on the moderation page: data-mod="<what>/<id>".
+let modReports = new Map();
+function moderate(btn) {
+  const [what, id] = btn.dataset.mod.split("/");
+  const rep = modReports.get(id);
+  const ask = (title, submit, done, run) => openSheet({ title, fields: reasonField, submit, run: async ({ reason }) => { await run(reason); toast(done); renderPage(); } });
+  const report = (action) => async (reason) => {
+    const batch = fb.writeBatch(fb.db);
+    logAction(batch, action, { targetId: rep.targetId, targetUid: rep.targetUid, postId: rep.postId, reportId: id, reason });
+    await batch.commit();
+  };
+  if (what === "remove") openRemoval(rep.targetType, rep.targetId, { postId: rep.postId, reportId: id });
+  else if (what === "suspend") openSuspension(profiles.get(rep.targetUid), id);
+  else if (what === "dismiss") ask("Close without action", "Close report", "Report closed", report("dismiss_report"));
+  else if (what === "reopen") ask("Reopen this report", "Reopen", "Back in the queue", report("reopen_report"));
+  else if (what === "lift") ask("Lift this suspension", "Lift it", "Suspension lifted", (reason) => setSuspension(id, 0, reason));
+  else ask("Put it back", "Put it back", "It's back, as it was", (reason) => restoreContent(what === "restorePost" ? "post" : "comment", id, reason));
+}
+
+const MOD_TABS = { reports: "Reports", closed: "Closed", removed: "Removed", suspended: "Suspended", log: "Log" };
+async function renderModeration(tab = "reports") {
+  if (!isModerator) return renderLost();
+  if (!MOD_TABS[tab]) tab = "reports";
+  const { collection, query, where, orderBy, limit, getDocs, db } = fb;
+  const load = async (col, ...q) => (await getDocs(query(collection(db, col), ...q, limit(50)))).docs.map((d) => ({ id: d.id, ...d.data() }));
+  const who = (uid) => { const p = profiles.get(uid); return p ? `<a class="text-button" href="#/u/${encodeURIComponent(p.username)}">@${escapeHTML(p.username)}</a>` : "someone"; };
+  const when = (t) => `<time title="${toDate(t).toLocaleString()}">${timeAgo(toDate(t))}</time>`;
+  const card = (head, quote, foot, actions) => `<li class="mod-card"><p class="mod-head">${head}</p>${quote ? `<blockquote>${escapeHTML(quote.length > 600 ? quote.slice(0, 600) + "…" : quote)}</blockquote>` : ""}${foot ? `<p class="mod-foot">${foot}</p>` : ""}${actions ? `<div class="mod-actions">${actions}</div>` : ""}</li>`;
+  const button = (what, id, label) => `<button class="outline-button" data-mod="${what}/${id}">${label}</button>`;
+  let items, none;
+
+  if (tab === "reports" || tab === "closed") {
+    const rows = tab === "reports" ? await load("reports", where("status", "==", "open"), orderBy("createdAt", "desc"))
+      : await load("reports", where("status", "in", ["actioned", "dismissed"]), orderBy("createdAt", "desc"));
+    await loadProfiles(rows.flatMap((x) => [x.reporterId, x.targetUid]));
+    modReports = new Map(rows.map((x) => [x.id, x]));
+    items = rows.map((x) => card(
+      `<strong>${REASONS[x.reason]}</strong> ${{ user: "Account:", post: "Post by", comment: "Reply by" }[x.targetType]} ${who(x.targetUid)}${x.postId ? ` <a class="text-button" href="#/p/${encodeURIComponent(x.postId)}">Open post</a>` : ""}`,
+      x.excerpt, `Reported by ${who(x.reporterId)} ${when(x.createdAt)}${x.details ? `: ${escapeHTML(x.details)}` : ""}`,
+      tab === "closed" ? `<span class="muted">${x.status === "actioned" ? "Acted on" : "No action"}</span>${button("reopen", x.id, "Reopen")}`
+        : `${x.targetType === "user" ? "" : button("remove", x.id, x.targetType === "post" ? "Remove post" : "Remove reply")}${button("suspend", x.id, "Suspend account")}${button("dismiss", x.id, "No action")}`));
+    none = tab === "reports" ? ["Nothing waiting", "New reports land here."] : ["Nothing closed yet", "Reports that have been dealt with are kept here."];
+  } else if (tab === "removed") {
+    const [posts, replies] = await Promise.all([load("removedPosts", where("status", "==", "removed")), load("removedComments", where("status", "==", "removed"))]);
+    const rows = [
+      ...posts.map((x) => ({ ...x, what: "restorePost", noun: "Post", text: x.post.body || (x.post.kind === "clip" ? "(A clip)" : "(Photos)") })),
+      ...replies.map((x) => ({ ...x, what: "restoreComment", noun: "Reply", text: x.comment.body }))
+    ].sort((a, b) => toDate(b.at) - toDate(a.at));
+    await loadProfiles(rows.map((x) => x.authorId));
+    items = rows.map((x) => card(`<strong>${x.noun}</strong> by ${who(x.authorId)}, removed ${when(x.at)}`, x.text, "", button(x.what, x.id, "Put it back")));
+    none = ["Nothing has been removed", "Anything taken down is kept here, ready to go back."];
+  } else if (tab === "suspended") {
+    const rows = (await load("suspensions", where("active", "==", true))).filter((x) => !x.until || toDate(x.until) > new Date());
+    await loadProfiles(rows.map((x) => x.id));
+    items = rows.map((x) => card(`${who(x.id)} ${x.until ? `until ${toDate(x.until).toLocaleDateString(undefined, { dateStyle: "medium" })}` : "until it's lifted"}`, x.reason, "", button("lift", x.id, "Lift")));
+    none = ["Nobody is suspended", "Long may it last."];
+  } else {
+    const rows = await load("modActions", orderBy("at", "desc"));
+    await loadProfiles(rows.flatMap((x) => [x.modId, x.targetUid]));
+    items = rows.map((x) => card(`<strong>${ACTIONS[x.action]}</strong> ${who(x.targetUid)}`, "", `${who(x.modId)} ${when(x.at)}: ${escapeHTML(x.reason)}`, ""));
+    none = ["The log is empty", "Every decision is recorded here, with its reason."];
+  }
+  return `${pageHead("Moderation", "Read it twice, decide once. Everything here can be undone except the log.")}
+    <nav class="feed-tabs" aria-label="Moderation">${Object.entries(MOD_TABS).map(([k, label]) => `<a class="feed-tab${k === tab ? " active" : ""}" href="#/moderation/${k}"${k === tab ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
+    ${items.length ? `<ul class="mod-list">${items.join("")}</ul>` : empty(...none, "general")}`;
 }
 
 boot();

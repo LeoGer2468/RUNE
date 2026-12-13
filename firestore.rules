@@ -4,6 +4,9 @@ rules_version = '2';
 // Everything is denied unless a rule below allows it. Users can only create,
 // change or delete data that belongs to them, and like/comment counters can
 // only move by exactly one, in the same write as the like or comment itself.
+// Anything that reaches another person (posts, replies, messages, likes,
+// follows) also needs a confirmed email address and an account that isn't
+// suspended, and is refused between people when either has blocked the other.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -11,6 +14,10 @@ service cloud.firestore {
     function signedIn() { return request.auth != null; }
     function uid() { return request.auth.uid; }
     function doc(path) { return /databases/$(database)/documents/$(path); }
+
+    // Your Cloudinary cloud name (public). Must match CLOUDINARY_CLOUD_NAME in
+    // worker/wrangler.toml. Until it's set, posts with photos or clips are refused.
+    function cloudName() { return 'YOUR_CLOUD_NAME'; }
 
     // Must match CHANNELS in app.js.
     function channelIds() {
@@ -24,6 +31,196 @@ service cloud.firestore {
     }
     function validWebsite(w) { return w == '' || (w is string && w.size() <= 200 && w.matches('^https?://[^\\s<>"]+$')); }
 
+    // ─── Who may act ───────────────────────────────────────────────────────
+    function suspended() {
+      let path = doc(/suspensions/$(uid()));
+      return exists(path) && get(path).data.active
+        && (get(path).data.until == null || get(path).data.until > request.time);
+    }
+    function canAct() { return signedIn() && request.auth.token.email_verified == true && !suspended(); }
+    function blocked(other) {
+      return exists(doc(/blocks/$(other + '_' + uid()))) || exists(doc(/blocks/$(uid() + '_' + other)));
+    }
+    function isMod() { return signedIn() && exists(doc(/moderators/$(uid()))); }
+
+    // Every post, reply, message, follow and report updates the author's
+    // "turn" for that kind in the same write (see /limits), naming the new
+    // document, so one turn can't cover two of them.
+    function turn(kind) { return getAfter(doc(/limits/$(uid())/turns/$(kind))).data; }
+    function tookTurn(kind, id) {
+      let t = turn(kind);
+      return t.last == id && t.at == request.time;
+    }
+    // For text, the turn also keeps a fingerprint, to refuse repeats.
+    function tookTextTurn(kind, id, text, min) {
+      let t = turn(kind);
+      return t.last == id && t.at == request.time
+        && (t.recent[0] == hashing.sha256(text).toHexString().lower() || (text.size() < min && t.recent[0] == ''));
+    }
+
+    // A moderator's change must cite an entry they add to the log in the same write.
+    function logged(actionId, action, targetId) {
+      let entry = getAfter(doc(/modActions/$(actionId))).data;
+      return entry.modId == uid() && entry.at == request.time && entry.action == action && entry.targetId == targetId;
+    }
+
+    // ─── Rate limits ───────────────────────────────────────────────────────
+    // limits/<uid>/turns/<kind>: when the last one was, and how many this hour.
+    // Must match LIMITS in app.js. Firestore stops at 1,000 expressions per
+    // write, and a four-photo post comes close: keep these rules lean.
+    match /limits/{owner}/turns/{kind} {
+      // Seconds between two, then how many an hour for accounts under a day old, then for everyone else.
+      function limitsFor() {
+        return {'post': [15, 5, 20], 'reply': [3, 20, 100], 'message': [0, 300, 300], 'follow': [0, 20, 60], 'report': [3, 20, 20]}[kind];
+      }
+      // The last five fingerprints, newest first. '' means "too short to compare".
+      function recentOk(now, before) {
+        return kind in ['post', 'reply']
+          ? (now[0] == '' || !(now[0] in before)) && now == [now[0]].concat(before.size() > 4 ? before[0:4] : before)
+          : now == [];
+      }
+      function nextTurn(d, old) {
+        let limits = limitsFor();
+        return d.at == request.time
+          && d.keys().hasOnly(['at', 'start', 'n', 'last', 'recent'])
+          && request.time > old.at + duration.value(limits[0], 's')
+          && recentOk(d.recent, old.recent)
+          && (d.start == old.start
+              ? d.n == old.n + 1 && (d.n <= limits[1]
+                  || (d.n <= limits[2] && get(doc(/users/$(owner))).data.createdAt < request.time - duration.value(1, 'd')))
+              : d.start == request.time && d.n == 1 && request.time > old.start + duration.value(1, 'h'));
+      }
+      function firstTurn(d) {
+        return d.at == request.time && d.start == request.time && d.n == 1
+          && d.keys().hasOnly(['at', 'start', 'n', 'last', 'recent'])
+          && limitsFor() != null && recentOk(d.recent, []);
+      }
+      allow get: if signedIn() && owner == uid();
+      allow create: if signedIn() && owner == uid() && firstTurn(request.resource.data);
+      allow update: if signedIn() && owner == uid() && nextTurn(request.resource.data, resource.data);
+      allow delete: if signedIn() && owner == uid() && !existsAfter(doc(/users/$(owner))); // closing the account
+    }
+
+    // ─── Blocking and muting ───────────────────────────────────────────────
+    // Private to the person who did it. Blocks are enforced by blocked();
+    // muting only changes what the muter sees.
+    match /blocks/{id} {
+      allow read: if signedIn() && resource.data.blockerId == uid();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['blockerId', 'blockedId', 'createdAt'])
+        && request.resource.data.blockerId == uid()
+        && request.resource.data.blockedId != uid()
+        && id == uid() + '_' + request.resource.data.blockedId
+        && exists(doc(/users/$(request.resource.data.blockedId)))
+        && request.resource.data.createdAt == request.time;
+      allow delete: if signedIn() && resource.data.blockerId == uid();
+    }
+    match /mutes/{id} {
+      allow read: if signedIn() && resource.data.muterId == uid();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['muterId', 'mutedId', 'createdAt'])
+        && request.resource.data.muterId == uid()
+        && request.resource.data.mutedId != uid()
+        && id == uid() + '_' + request.resource.data.mutedId
+        && exists(doc(/users/$(request.resource.data.mutedId)))
+        && request.resource.data.createdAt == request.time;
+      allow delete: if signedIn() && resource.data.muterId == uid();
+    }
+
+    // ─── Reports ───────────────────────────────────────────────────────────
+    // Only the reporter and moderators can read one. The excerpt must match
+    // what was posted, so it still stands if the author deletes the original.
+    match /reports/{id} {
+      allow read: if signedIn() && (resource.data.reporterId == uid() || isMod());
+      allow create: if signedIn() && !suspended() && reportOk(request.resource.data) && tookTurn('report', id);
+      allow update: if isMod()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'actionId'])
+        && request.resource.data.status in ['open', 'actioned', 'dismissed']
+        && getAfter(doc(/modActions/$(request.resource.data.actionId))).data.reportId == id
+        && getAfter(doc(/modActions/$(request.resource.data.actionId))).data.modId == uid()
+        && getAfter(doc(/modActions/$(request.resource.data.actionId))).data.at == request.time;
+
+      function reportOk(d) {
+        return d.keys().hasOnly(['reporterId', 'targetType', 'targetId', 'targetUid', 'postId', 'reason', 'details', 'excerpt', 'status', 'createdAt'])
+          && d.reporterId == uid() && d.targetUid is string && d.targetUid != uid()
+          && d.targetId is string && d.postId is string
+          && id == uid() + '_' + d.targetType + '_' + d.targetId
+          && d.reason in ['spam', 'harassment', 'hate', 'violence', 'sexual', 'impersonation', 'scam', 'copyright', 'illegal', 'other']
+          && d.details is string && d.details.size() <= 1000
+          && d.status == 'open' && d.createdAt == request.time
+          && ((d.targetType == 'user' && d.targetId == d.targetUid && d.postId == '' && d.excerpt == '' && exists(doc(/users/$(d.targetUid))))
+           || (d.targetType == 'post' && d.postId == d.targetId && sameAs(get(doc(/posts/$(d.postId))).data, d))
+           || (d.targetType == 'comment' && sameAs(get(doc(/posts/$(d.postId)/comments/$(d.targetId))).data, d)));
+      }
+      function sameAs(original, d) { return original.authorId == d.targetUid && original.body == d.excerpt; }
+    }
+
+    // ─── Moderation ────────────────────────────────────────────────────────
+    // Moderators are added by hand in the Firebase console: a document in
+    // "moderators" whose id is their user id. Nothing in the app can add one.
+    match /moderators/{id} {
+      allow get: if signedIn() && id == uid();
+    }
+    // The log. Entries can be added, never changed or removed.
+    match /modActions/{id} {
+      allow read: if isMod();
+      allow create: if isMod()
+        && request.resource.data.keys().hasOnly(['modId', 'action', 'targetId', 'targetUid', 'postId', 'reportId', 'reason', 'at'])
+        && request.resource.data.modId == uid()
+        && request.resource.data.action in ['remove_post', 'restore_post', 'remove_comment', 'restore_comment', 'suspend', 'unsuspend', 'dismiss_report', 'reopen_report']
+        && request.resource.data.targetId is string && request.resource.data.targetUid is string
+        && request.resource.data.postId is string && request.resource.data.reportId is string
+        && validText(request.resource.data.reason, 500)
+        && request.resource.data.at == request.time;
+    }
+    // Removing moves a post here, whole, so it can be put back unchanged.
+    // Its author can still read it.
+    match /removedPosts/{postId} {
+      allow read: if signedIn() && (resource.data.authorId == uid() || isMod());
+      allow create, update: if isMod()
+        && request.resource.data.keys().hasOnly(['post', 'authorId', 'mediaIds', 'status', 'actionId', 'at'])
+        && request.resource.data.at == request.time
+        && ((request.resource.data.status == 'removed'
+              && request.resource.data.post == get(doc(/posts/$(postId))).data
+              && request.resource.data.authorId == request.resource.data.post.authorId
+              && request.resource.data.mediaIds == request.resource.data.post.get('mediaIds', [])
+              && !existsAfter(doc(/posts/$(postId)))
+              && logged(request.resource.data.actionId, 'remove_post', postId))
+         || (request.resource.data.status == 'restored'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'actionId', 'at'])
+              && existsAfter(doc(/posts/$(postId)))
+              && logged(request.resource.data.actionId, 'restore_post', postId)));
+    }
+    match /removedComments/{commentId} {
+      allow read: if signedIn() && (resource.data.authorId == uid() || isMod());
+      allow create, update: if isMod()
+        && request.resource.data.keys().hasOnly(['comment', 'postId', 'authorId', 'status', 'actionId', 'at'])
+        && request.resource.data.at == request.time
+        && ((request.resource.data.status == 'removed'
+              && request.resource.data.comment == get(original()).data
+              && request.resource.data.authorId == request.resource.data.comment.authorId
+              && !existsAfter(original())
+              && logged(request.resource.data.actionId, 'remove_comment', commentId))
+         || (request.resource.data.status == 'restored'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'actionId', 'at'])
+              && existsAfter(original())
+              && logged(request.resource.data.actionId, 'restore_comment', commentId)));
+      function original() { return doc(/posts/$(request.resource.data.postId)/comments/$(commentId)); }
+    }
+    // Suspensions end by themselves at "until", or when a moderator lifts them.
+    match /suspensions/{userId} {
+      allow get: if signedIn() && (userId == uid() || isMod());
+      allow list: if isMod();
+      allow create, update: if isMod() && userId != uid()
+        && !exists(doc(/moderators/$(userId)))
+        && request.resource.data.keys().hasOnly(['active', 'until', 'reason', 'actionId', 'at'])
+        && request.resource.data.active is bool
+        && (request.resource.data.until == null || request.resource.data.until is timestamp)
+        && validText(request.resource.data.reason, 500)
+        && request.resource.data.at == request.time
+        && logged(request.resource.data.actionId, request.resource.data.active ? 'suspend' : 'unsuspend', userId);
+    }
+
     // ─── Profiles ──────────────────────────────────────────────────────────
     match /users/{userId} {
       allow read: if signedIn();
@@ -35,21 +232,34 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         // The username must be claimed in the same write.
         && getAfter(doc(/usernames/$(request.resource.data.username))).data.uid == uid();
-      allow update: if signedIn() && userId == uid()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio', 'avatar', 'website'])
+      allow update: if signedIn() && userId == uid() && !suspended()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio', 'avatar', 'website', 'dye', 'pinned'])
         && validText(request.resource.data.displayName, 40)
         && request.resource.data.bio is string && request.resource.data.bio.size() <= 280
         && validAvatar(request.resource.data.get('avatar', ''))
-        && validWebsite(request.resource.data.get('website', ''));
+        && validWebsite(request.resource.data.get('website', ''))
+        && request.resource.data.get('dye', '') in ['', 'woad', 'iron', 'moss', 'walnut', 'orchil', 'madder', 'weld', 'ochre']
+        && pinOk(request.resource.data.get('pinned', ''), resource.data.get('pinned', ''));
+      // Only your own post can be pinned. (Checked when it changes: the post may be gone later.)
+      function pinOk(now, before) {
+        return now == before || now == '' || (now is string && get(doc(/posts/$(now))).data.authorId == uid());
+      }
+      // Closing an account: the profile and its username go together, or not at all.
+      allow delete: if signedIn() && userId == uid() && !existsAfter(doc(/usernames/$(resource.data.username)));
     }
 
     // One document per username, so two people can never claim the same one.
     match /usernames/{name} {
       allow get: if true; // lets the sign-up form check availability
-      allow create: if signedIn() && validUsername(name)
+      allow create: if signedIn() && validUsername(name) && !reservedName(name)
         && request.resource.data.keys().hasOnly(['uid'])
         && request.resource.data.uid == uid()
         && getAfter(doc(/users/$(uid()))).data.username == name;
+      allow delete: if signedIn() && resource.data.uid == uid() && !existsAfter(doc(/users/$(uid())));
+      // Names that could pass for the people running RUNE. Must match RESERVED_RE in app.js.
+      function reservedName(n) {
+        return n.matches('^(.*_)?(rune|runeonline|shards|admin|administrator|moderator|mod|official|staff|support|security|system)(_.*)?$');
+      }
     }
 
     // ─── Following people ──────────────────────────────────────────────────
@@ -60,9 +270,12 @@ service cloud.firestore {
         && request.resource.data.followerId == uid()
         && request.resource.data.followingId != uid()
         && followId == uid() + '_' + request.resource.data.followingId
+        && canAct() && !blocked(request.resource.data.followingId)
+        && tookTurn('follow', request.resource.data.followingId)
         && exists(doc(/users/$(request.resource.data.followingId)))
         && request.resource.data.createdAt == request.time;
-      allow delete: if signedIn() && resource.data.followerId == uid();
+      // You can stop following, or remove someone who follows you.
+      allow delete: if signedIn() && (resource.data.followerId == uid() || resource.data.followingId == uid());
     }
 
     // ─── Channel membership ────────────────────────────────────────────────
@@ -81,46 +294,79 @@ service cloud.firestore {
     match /posts/{postId} {
       allow read: if signedIn();
 
-      allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'channelId', 'body', 'createdAt', 'likeCount', 'commentCount', 'media', 'kind'])
-        && request.resource.data.authorId == uid()
-        && request.resource.data.authorUsername == get(doc(/users/$(uid()))).data.username
-        && request.resource.data.authorName == get(doc(/users/$(uid()))).data.displayName
-        && request.resource.data.channelId in channelIds()
-        && validBodyAndMedia(request.resource.data)
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.likeCount == 0
-        && request.resource.data.commentCount == 0;
+      allow create: if canAct() && newPost(request.resource.data);
+      function newPost(d) {
+        let author = get(doc(/users/$(uid()))).data;
+        return d.authorId == uid()
+          && d.authorUsername == author.username && d.authorName == author.displayName
+          && d.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'channelId', 'body', 'createdAt', 'likeCount', 'commentCount', 'media', 'mediaIds', 'kind', 'tags', 'quoteId'])
+          && d.channelId in channelIds()
+          && d.createdAt == request.time && d.likeCount == 0 && d.commentCount == 0
+          && tookTextTurn('post', postId, d.body, 1)
+          && validBodyAndMedia(d) && tagsOk(d) && quoteOk(d);
+      }
+      // #words from the text, so a tag's page can find the post.
+      function tagsOk(d) {
+        return !('tags' in d) || (d.tags is list && d.tags.size() <= 5 && d.tags.join('').size() <= 150);
+      }
+      // A quoted post has to exist, and its author can't have blocked you (or you them).
+      function quoteOk(d) {
+        return !('quoteId' in d) || (d.quoteId is string && !blocked(get(doc(/posts/$(d.quoteId))).data.authorId));
+      }
+      // Authors can change the words of a post, and it says so. Everything else is fixed.
+      function edited() {
+        let d = request.resource.data;
+        return canAct() && resource.data.authorId == uid()
+          && d.diff(resource.data).affectedKeys().hasOnly(['body', 'tags', 'editedAt'])
+          && d.editedAt == request.time
+          && d.body is string && d.body.size() <= 5000 && (d.body.trim().size() >= 1 || 'kind' in d)
+          && tagsOk(d);
+      }
+      // A moderator putting a removed post back, exactly as it was.
+      allow create: if isMod()
+        && get(doc(/removedPosts/$(postId))).data.status == 'removed'
+        && getAfter(doc(/removedPosts/$(postId))).data.status == 'restored'
+        && request.resource.data == get(doc(/removedPosts/$(postId))).data.post;
 
       allow delete: if signedIn() && resource.data.authorId == uid();
+      allow delete: if isMod() && getAfter(doc(/removedPosts/$(postId))).data.status == 'removed';
 
       // Text-only posts need text. Photo posts have 1–4 photos and clips one
-      // video; for those the text is optional. Files live in Cloudflare R2
-      // under media/<author uid>/, so a post can only point at its author's files.
+      // video; for those the text is optional. Files live in Cloudinary under
+      // rune/<author uid>/, so a post can only point at its author's files.
+      // mediaIds repeats the ids in order: the media Worker searches it to make
+      // sure it never deletes a file that a post uses.
       function validBodyAndMedia(d) {
-        return (!d.keys().hasAny(['media', 'kind']) && validText(d.body, 5000))
-          || (d.keys().hasAll(['media', 'kind'])
+        return (!d.keys().hasAny(['media', 'mediaIds', 'kind']) && validText(d.body, 5000))
+          || (d.keys().hasAll(['media', 'mediaIds', 'kind'])
               && d.body is string && d.body.size() <= 5000
-              && d.media is list
-              && ((d.kind == 'clip' && d.media.size() == 1 && mediaItem(d.media[0], 'video'))
-               || (d.kind == 'photo' && d.media.size() >= 1 && d.media.size() <= 4
-                   && mediaItem(d.media[0], 'image')
-                   && (d.media.size() < 2 || mediaItem(d.media[1], 'image'))
-                   && (d.media.size() < 3 || mediaItem(d.media[2], 'image'))
-                   && (d.media.size() < 4 || mediaItem(d.media[3], 'image')))));
+              && d.media is list && d.mediaIds is list && d.mediaIds.size() == d.media.size()
+              && (d.kind == 'clip' ? d.media.size() == 1 && clipOk(d.media[0], d.mediaIds[0])
+                : d.kind == 'photo' && photosOk(d.media, d.mediaIds, d.media.size())));
       }
-      function mediaItem(m, type) {
-        return m is map
-          && m.keys().hasOnly(['key', 'type', 'w', 'h'])
-          && m.type == type
-          && m.key is string
-          && m.key.matches('media/' + uid() + '/[a-f0-9]{32}[.]' + (type == 'image' ? 'jpg' : '(mp4|mov|webm)'))
-          && m.w is int && m.w > 0 && m.w <= 10000
-          && m.h is int && m.h > 0 && m.h <= 10000;
+      function photosOk(m, ids, n) {
+        let start = 'https://res.cloudinary.com/' + cloudName() + '/image/upload/v';
+        return n >= 1 && n <= 4 && photoOk(m[0], ids[0], start)
+          && (n < 2 || photoOk(m[1], ids[1], start))
+          && (n < 3 || photoOk(m[2], ids[2], start))
+          && (n < 4 || photoOk(m[3], ids[3], start));
+      }
+      function photoOk(m, id, start) {
+        return fileOk(m, id) && m.type == 'image' && m.url.matches(start + '[0-9]+/' + id + '[.](jpg|png|webp)');
+      }
+      // The middle part is the MP4 version of a clip (MP4 in worker/src/cloudinary.js).
+      function clipOk(m, id) {
+        return fileOk(m, id) && m.type == 'video'
+          && m.url.matches('https://res.cloudinary.com/' + cloudName() + '/video/upload/(c_limit,h_1280,q_auto,vc_h264,w_1280/)?v[0-9]+/' + id + '[.](mp4|webm)');
+      }
+      function fileOk(m, id) {
+        return m.id == id && id.matches('rune/' + uid() + '/[a-f0-9]{32}')
+          && m.keys().hasOnly(['id', 'url', 'type', 'w', 'h', 'alt']) && m.get('alt', '').size() <= 500
+          && m.w is int && m.w > 0 && m.w <= 10000 && m.h is int && m.h > 0 && m.h <= 10000;
       }
 
-      // Counter updates, only alongside the matching like or comment write.
-      allow update: if signedIn() && (likeChange() || commentAdded() || commentRemoved());
+      // Counter updates, only alongside the matching like or comment write; or an edit.
+      allow update: if signedIn() && (likeChange() || commentAdded() || commentRemoved() || edited());
 
       function likeChange() {
         let likePath = doc(/likes/$(postId + '_' + uid()));
@@ -151,24 +397,56 @@ service cloud.firestore {
 
       match /comments/{commentId} {
         allow read: if signedIn();
-        allow create: if signedIn()
-          && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'body', 'createdAt'])
-          && request.resource.data.authorId == uid()
-          && request.resource.data.authorUsername == get(doc(/users/$(uid()))).data.username
-          && request.resource.data.authorName == get(doc(/users/$(uid()))).data.displayName
-          && validText(request.resource.data.body, 1000)
-          && request.resource.data.createdAt == request.time
+        allow create: if canAct() && newComment(request.resource.data);
+        function newComment(d) {
+          let author = get(doc(/users/$(uid()))).data;
+          let before = get(doc(/posts/$(postId))).data;
+          let after = getAfter(doc(/posts/$(postId))).data;
+          return d.authorId == uid()
+            && d.authorUsername == author.username && d.authorName == author.displayName
+            && d.keys().hasOnly(['authorId', 'authorUsername', 'authorName', 'body', 'createdAt'])
+            && validText(d.body, 1000) && d.createdAt == request.time
+            && after.lastCommentId == commentId && after.commentCount == before.commentCount + 1
+            && !blocked(before.authorId)
+            && tookTextTurn('reply', commentId, d.body, 20);
+        }
+        // A moderator putting a removed reply back.
+        allow create: if isMod()
+          && get(doc(/removedComments/$(commentId))).data.status == 'removed'
+          && getAfter(doc(/removedComments/$(commentId))).data.status == 'restored'
+          && request.resource.data == get(doc(/removedComments/$(commentId))).data.comment
           && getAfter(doc(/posts/$(postId))).data.lastCommentId == commentId
           && getAfter(doc(/posts/$(postId))).data.commentCount == get(doc(/posts/$(postId))).data.commentCount + 1;
-        allow delete: if signedIn() && resource.data.authorId == uid()
-          && getAfter(doc(/posts/$(postId))).data.lastRemovedCommentId == commentId
-          && getAfter(doc(/posts/$(postId))).data.commentCount == get(doc(/posts/$(postId))).data.commentCount - 1;
+        allow delete: if signedIn()
+          && (resource.data.authorId == uid()
+              || (isMod() && getAfter(doc(/removedComments/$(commentId))).data.status == 'removed'))
+          && (!exists(doc(/posts/$(postId))) // the post it answered is already gone
+              || (getAfter(doc(/posts/$(postId))).data.lastRemovedCommentId == commentId
+                  && getAfter(doc(/posts/$(postId))).data.commentCount == get(doc(/posts/$(postId))).data.commentCount - 1));
       }
+    }
+    // One person's replies across every post (the Replies tab, and closing an account).
+    match /{path=**}/comments/{commentId} {
+      allow list: if signedIn();
+    }
+
+    // ─── Saved posts ───────────────────────────────────────────────────────
+    // Private: the author isn't told, and nobody else can see the list.
+    match /bookmarks/{id} {
+      allow read: if signedIn() && resource.data.uid == uid();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'postId', 'createdAt'])
+        && request.resource.data.uid == uid()
+        && id == uid() + '_' + request.resource.data.postId
+        && exists(doc(/posts/$(request.resource.data.postId)))
+        && request.resource.data.createdAt == request.time;
+      allow delete: if signedIn() && resource.data.uid == uid();
     }
 
     // ─── Notifications ─────────────────────────────────────────────────────
     // Written by the person who acted, in the same write as the like, reply or
-    // follow, with an id tied to that action so it can't be faked or repeated.
+    // follow (mentions and quotes come just after), with an id tied to that
+    // action so it can't be faked or repeated.
     match /notifications/{nid} {
       allow read: if signedIn() && resource.data.recipientId == uid();
       allow update: if signedIn() && resource.data.recipientId == uid()
@@ -182,7 +460,9 @@ service cloud.firestore {
         && request.resource.data.recipientId != uid()
         && request.resource.data.read == false
         && request.resource.data.createdAt == request.time
-        && (likeNotice(request.resource.data) || commentNotice(request.resource.data) || followNotice(request.resource.data));
+        && !blocked(request.resource.data.recipientId)
+        && (likeNotice(request.resource.data) || commentNotice(request.resource.data) || followNotice(request.resource.data)
+            || quoteNotice(request.resource.data) || mentionNotice(request.resource.data));
 
       function likeNotice(d) {
         return d.type == 'like'
@@ -203,6 +483,25 @@ service cloud.firestore {
           && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'read', 'createdAt'])
           && nid == 'follow_' + uid() + '_' + d.recipientId
           && existsAfter(doc(/follows/$(uid() + '_' + d.recipientId)));
+      }
+      function quoteNotice(d) {
+        let post = get(doc(/posts/$(d.postId))).data;
+        return d.type == 'quote' && canAct()
+          && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'postId', 'read', 'createdAt'])
+          && nid == 'quote_' + d.postId
+          && post.authorId == uid()
+          && get(doc(/posts/$(post.quoteId))).data.authorId == d.recipientId;
+      }
+      // The text really has to contain @theirname, and one full of names tells nobody.
+      function mentionNotice(d) {
+        let isReply = d.get('commentId', '') != '';
+        let text = isReply ? get(doc(/posts/$(d.postId)/comments/$(d.commentId))).data : get(doc(/posts/$(d.postId))).data;
+        return d.type == 'mention' && canAct()
+          && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'postId', 'commentId', 'read', 'createdAt'])
+          && nid == 'mention_' + (isReply ? d.commentId : d.postId) + '_' + d.recipientId
+          && text.authorId == uid()
+          && text.body.split('@').size() <= 11
+          && text.body.lower().matches('(?s)(.*[^a-z0-9_])?@' + get(doc(/users/$(d.recipientId))).data.username + '([^a-z0-9_].*)?');
       }
     }
 
@@ -234,6 +533,7 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && lastMessageOk(request.resource.data)
         && request.resource.data.readAt.keys().hasOnly([uid()])
+        && canAct() && !blocked(otherMember(request.resource.data.members))
         // the other person must follow you
         && exists(doc(/follows/$(otherMember(request.resource.data.members) + '_' + uid())));
 
@@ -242,7 +542,7 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'updatedAt', 'readAt'])
         && request.resource.data.readAt.diff(resource.data.readAt).affectedKeys().hasOnly([uid()])
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessage', 'updatedAt'])
-            || lastMessageOk(request.resource.data));
+            || (lastMessageOk(request.resource.data) && canAct() && !blocked(otherMember(members()))));
 
       function otherMember(m) { return m[0] == uid() ? m[1] : m[0]; }
 
@@ -253,7 +553,9 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly(['senderId', 'body', 'createdAt'])
           && request.resource.data.senderId == uid()
           && validText(request.resource.data.body, 2000)
-          && request.resource.data.createdAt == request.time;
+          && request.resource.data.createdAt == request.time
+          && canAct() && tookTurn('message', mid)
+          && !blocked(otherMember(getAfter(doc(/conversations/$(cid))).data.members));
       }
     }
 
@@ -264,6 +566,7 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['postId', 'uid', 'createdAt'])
         && request.resource.data.uid == uid()
         && likeId == request.resource.data.postId + '_' + uid()
+        && canAct() && !blocked(get(doc(/posts/$(request.resource.data.postId))).data.authorId)
         && request.resource.data.createdAt == request.time
         && getAfter(doc(/posts/$(request.resource.data.postId))).data.likeCount
            == get(doc(/posts/$(request.resource.data.postId))).data.likeCount + 1;

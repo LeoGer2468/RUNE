@@ -2,10 +2,16 @@ name = "rune-media"
 main = "src/index.js"
 compatibility_date = "2025-06-01"
 
+# Public settings only. The Cloudinary keys are secrets: they go in .dev.vars
+# locally and in Cloudflare's secret store when deployed (see README).
 [vars]
 PROJECT_ID = "rune-a1cac"
 ALLOWED_ORIGINS = "https://runeonline.web.app,https://runeonline.firebaseapp.com,https://rune-a1cac.web.app,https://rune-a1cac.firebaseapp.com,http://localhost:8000"
-
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "rune-media"
+# Your Cloudinary cloud name. It's public, and must match cloudName() in firestore.rules.
+CLOUDINARY_CLOUD_NAME = ""
+# Firebase user ids (comma separated) who see credit usage and warnings in Settings.
+ADMIN_UIDS = ""
+# Percent of the monthly credits at which to warn admins, and to pause uploads.
+USAGE_WARN_PERCENT = "75"
+USAGE_PAUSE_PERCENT = "90"
+USER_QUOTA_MB = "300"
