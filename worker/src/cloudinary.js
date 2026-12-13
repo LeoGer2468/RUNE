@@ -73,7 +73,7 @@ export async function upload(env, { kind, params, body, first, size }) {
   }
   if (res.ok && data.public_id) return data;
   console.error("Cloudinary refused an upload", res.status, data?.error?.message);
-  if (res.status === 400) throw httpError(415, "That file couldn't be read as a photo or video.");
+  if (res.status === 400) throw httpError(415, kind === "raw" ? "The media service wouldn't take that file." : "That file couldn't be read as a photo or video.");
   throw unavailable();
 }
 
@@ -127,7 +127,7 @@ async function adminApi(env, path) {
 // Everything one person has stored: [{ id, kind, bytes, created }].
 export async function listFiles(env, uid) {
   const files = [];
-  for (const kind of ["image", "video"]) {
+  for (const kind of ["image", "video", "raw"]) {
     let cursor = "";
     do {
       const q = new URLSearchParams({ prefix: `rune/${uid}/`, max_results: "500", ...(cursor && { next_cursor: cursor }) });

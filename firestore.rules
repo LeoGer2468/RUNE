@@ -17,7 +17,8 @@ service cloud.firestore {
 
     // Your Cloudinary cloud name (public). Must match CLOUDINARY_CLOUD_NAME in
     // worker/wrangler.toml. Until it's set, posts with photos or clips are refused.
-    function cloudName() { return 'YOUR_CLOUD_NAME'; }
+    // '$off' means uploads are off: "$" can't match inside an address, so every file is refused.
+    function cloudName() { return '$off'; }
 
     // Must match CHANNELS in app.js.
     function channelIds() {
@@ -30,6 +31,46 @@ service cloud.firestore {
       return a == '' || (a is string && a.size() <= 150000 && a.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$'));
     }
     function validWebsite(w) { return w == '' || (w is string && w.size() <= 200 && w.matches('^https?://[^\\s<>"]+$')); }
+
+    // ─── Photos, clips and files ───────────────────────────────────────────
+    // Files live in Cloudinary under rune/<uid>/, so people can only point at
+    // their own. Used by posts, direct messages and community messages.
+    function host(kind) { return 'https://res.cloudinary.com/' + cloudName() + '/' + kind + '/upload/'; }
+    function photoOk(m, id, start) {
+      return pictureOk(m, id) && m.type == 'image' && m.url.matches(start + '[0-9]+/' + id + '[.](jpg|png|webp)');
+    }
+    // The middle part is the MP4 version of a clip (MP4 in worker/src/cloudinary.js).
+    function clipOk(m, id) {
+      return pictureOk(m, id) && m.type == 'video'
+        && m.url.matches(host('video') + '(c_limit,h_1280,q_auto,vc_h264,w_1280/)?v[0-9]+/' + id + '[.](mp4|webm)');
+    }
+    function pictureOk(m, id) {
+      return m.id == id && id.matches('rune/' + uid() + '/[a-f0-9]{32}')
+        && m.keys().hasOnly(['id', 'url', 'type', 'w', 'h', 'alt']) && m.get('alt', '').size() <= 500
+        && m.w is int && m.w > 0 && m.w <= 10000 && m.h is int && m.h > 0 && m.h <= 10000;
+    }
+    // Any other kind of file. The endings must match FILES in app.js and in the Worker.
+    function fileOk(m, id) {
+      return m.id == id && m.type == 'file' && m.keys().hasOnly(['id', 'url', 'type', 'name', 'bytes'])
+        && id.matches('rune/' + uid() + '/[a-f0-9]{32}[.](pdf|txt|md|csv|json|docx|xlsx|pptx|odt|ods|odp|epub|zip|mp3|wav|ogg|m4a|flac)')
+        && m.url.matches(host('raw') + 'v[0-9]+/' + id)
+        && m.name is string && m.name.size() >= 1 && m.name.size() <= 120
+        && m.bytes is int && m.bytes > 0 && m.bytes <= 10485760;
+    }
+    function attachmentOk(m, id) {
+      return m.type == 'file' ? fileOk(m, id) : m.type == 'video' ? clipOk(m, id) : photoOk(m, id, host('image') + 'v');
+    }
+    // A message needs words, or one to four attachments of any kind.
+    function messageOk(d) {
+      return !d.keys().hasAny(['media', 'mediaIds']) ? validText(d.body, 2000)
+        : d.body is string && d.body.size() <= 2000
+          && d.media is list && d.mediaIds is list && d.mediaIds.size() == d.media.size()
+          && d.media.size() >= 1 && d.media.size() <= 4
+          && attachmentOk(d.media[0], d.mediaIds[0])
+          && (d.media.size() < 2 || attachmentOk(d.media[1], d.mediaIds[1]))
+          && (d.media.size() < 3 || attachmentOk(d.media[2], d.mediaIds[2]))
+          && (d.media.size() < 4 || attachmentOk(d.media[3], d.mediaIds[3]));
+    }
 
     // ─── Who may act ───────────────────────────────────────────────────────
     function suspended() {
@@ -71,7 +112,7 @@ service cloud.firestore {
     match /limits/{owner}/turns/{kind} {
       // Seconds between two, then how many an hour for accounts under a day old, then for everyone else.
       function limitsFor() {
-        return {'post': [15, 5, 20], 'reply': [3, 20, 100], 'message': [0, 300, 300], 'follow': [0, 20, 60], 'report': [3, 20, 20]}[kind];
+        return {'post': [15, 5, 20], 'reply': [3, 20, 100], 'message': [0, 300, 300], 'follow': [0, 20, 60], 'report': [3, 20, 20], 'community': [5, 2, 5]}[kind];
       }
       // The last five fingerprints, newest first. '' means "too short to compare".
       function recentOk(now, before) {
@@ -150,6 +191,11 @@ service cloud.firestore {
           && d.status == 'open' && d.createdAt == request.time
           && ((d.targetType == 'user' && d.targetId == d.targetUid && d.postId == '' && d.excerpt == '' && exists(doc(/users/$(d.targetUid))))
            || (d.targetType == 'post' && d.postId == d.targetId && sameAs(get(doc(/posts/$(d.postId))).data, d))
+           || (d.targetType == 'community' && d.targetId == d.postId && get(doc(/communities/$(d.targetId))).data.ownerId == d.targetUid
+               && get(doc(/communities/$(d.targetId))).data.name == d.excerpt)
+           // postId is "<community>/<room>". You can only report what you can see.
+           || (d.targetType == 'message' && canSee(d.postId.split('/')[0])
+               && sameAs(get(doc(/communities/$(d.postId.split('/')[0])/rooms/$(d.postId.split('/')[1])/messages/$(d.targetId))).data, d))
            || (d.targetType == 'comment' && sameAs(get(doc(/posts/$(d.postId)/comments/$(d.targetId))).data, d)));
       }
       function sameAs(original, d) { return original.authorId == d.targetUid && original.body == d.excerpt; }
@@ -167,7 +213,7 @@ service cloud.firestore {
       allow create: if isMod()
         && request.resource.data.keys().hasOnly(['modId', 'action', 'targetId', 'targetUid', 'postId', 'reportId', 'reason', 'at'])
         && request.resource.data.modId == uid()
-        && request.resource.data.action in ['remove_post', 'restore_post', 'remove_comment', 'restore_comment', 'suspend', 'unsuspend', 'dismiss_report', 'reopen_report']
+        && request.resource.data.action in ['remove_post', 'restore_post', 'remove_comment', 'restore_comment', 'remove_message', 'remove_community', 'suspend', 'unsuspend', 'dismiss_report', 'reopen_report']
         && request.resource.data.targetId is string && request.resource.data.targetUid is string
         && request.resource.data.postId is string && request.resource.data.reportId is string
         && validText(request.resource.data.reason, 500)
@@ -331,9 +377,8 @@ service cloud.firestore {
       allow delete: if signedIn() && resource.data.authorId == uid();
       allow delete: if isMod() && getAfter(doc(/removedPosts/$(postId))).data.status == 'removed';
 
-      // Text-only posts need text. Photo posts have 1–4 photos and clips one
-      // video; for those the text is optional. Files live in Cloudinary under
-      // rune/<author uid>/, so a post can only point at its author's files.
+      // Text-only posts need text. Photo posts have 1–4 photos, clips one video,
+      // and file posts 1–4 other files; for those the text is optional.
       // mediaIds repeats the ids in order: the media Worker searches it to make
       // sure it never deletes a file that a post uses.
       function validBodyAndMedia(d) {
@@ -342,27 +387,19 @@ service cloud.firestore {
               && d.body is string && d.body.size() <= 5000
               && d.media is list && d.mediaIds is list && d.mediaIds.size() == d.media.size()
               && (d.kind == 'clip' ? d.media.size() == 1 && clipOk(d.media[0], d.mediaIds[0])
+                : d.kind == 'files' ? filesOk(d.media, d.mediaIds, d.media.size())
                 : d.kind == 'photo' && photosOk(d.media, d.mediaIds, d.media.size())));
       }
       function photosOk(m, ids, n) {
-        let start = 'https://res.cloudinary.com/' + cloudName() + '/image/upload/v';
+        let start = host('image') + 'v';
         return n >= 1 && n <= 4 && photoOk(m[0], ids[0], start)
           && (n < 2 || photoOk(m[1], ids[1], start))
           && (n < 3 || photoOk(m[2], ids[2], start))
           && (n < 4 || photoOk(m[3], ids[3], start));
       }
-      function photoOk(m, id, start) {
-        return fileOk(m, id) && m.type == 'image' && m.url.matches(start + '[0-9]+/' + id + '[.](jpg|png|webp)');
-      }
-      // The middle part is the MP4 version of a clip (MP4 in worker/src/cloudinary.js).
-      function clipOk(m, id) {
-        return fileOk(m, id) && m.type == 'video'
-          && m.url.matches('https://res.cloudinary.com/' + cloudName() + '/video/upload/(c_limit,h_1280,q_auto,vc_h264,w_1280/)?v[0-9]+/' + id + '[.](mp4|webm)');
-      }
-      function fileOk(m, id) {
-        return m.id == id && id.matches('rune/' + uid() + '/[a-f0-9]{32}')
-          && m.keys().hasOnly(['id', 'url', 'type', 'w', 'h', 'alt']) && m.get('alt', '').size() <= 500
-          && m.w is int && m.w > 0 && m.w <= 10000 && m.h is int && m.h > 0 && m.h <= 10000;
+      function filesOk(m, ids, n) {
+        return n >= 1 && n <= 4 && fileOk(m[0], ids[0])
+          && (n < 2 || fileOk(m[1], ids[1])) && (n < 3 || fileOk(m[2], ids[2])) && (n < 4 || fileOk(m[3], ids[3]));
       }
 
       // Counter updates, only alongside the matching like or comment write; or an edit.
@@ -462,7 +499,7 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && !blocked(request.resource.data.recipientId)
         && (likeNotice(request.resource.data) || commentNotice(request.resource.data) || followNotice(request.resource.data)
-            || quoteNotice(request.resource.data) || mentionNotice(request.resource.data));
+            || quoteNotice(request.resource.data) || mentionNotice(request.resource.data) || roomNotice(request.resource.data));
 
       function likeNotice(d) {
         return d.type == 'like'
@@ -493,6 +530,20 @@ service cloud.firestore {
           && get(doc(/posts/$(post.quoteId))).data.authorId == d.recipientId;
       }
       // The text really has to contain @theirname, and one full of names tells nobody.
+      function names(text, who) {
+        return text.split('@').size() <= 11
+          && text.lower().matches('(?s)(.*[^a-z0-9_])?@' + get(doc(/users/$(who))).data.username + '([^a-z0-9_].*)?');
+      }
+      // Named or answered in a community, for people who are in it.
+      function roomNotice(d) {
+        let text = get(doc(/communities/$(d.communityId)/rooms/$(d.roomId)/messages/$(d.messageId))).data;
+        return d.type == 'room' && canAct()
+          && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'communityId', 'roomId', 'messageId', 'read', 'createdAt'])
+          && nid == 'room_' + d.messageId + '_' + d.recipientId
+          && text.authorId == uid() && exists(membership(d.communityId, d.recipientId))
+          && (names(text.body, d.recipientId)
+              || get(doc(/communities/$(d.communityId)/rooms/$(d.roomId)/messages/$(text.replyTo))).data.authorId == d.recipientId);
+      }
       function mentionNotice(d) {
         let isReply = d.get('commentId', '') != '';
         let text = isReply ? get(doc(/posts/$(d.postId)/comments/$(d.commentId))).data : get(doc(/posts/$(d.postId))).data;
@@ -500,8 +551,7 @@ service cloud.firestore {
           && d.keys().hasOnly(['type', 'actorId', 'recipientId', 'postId', 'commentId', 'read', 'createdAt'])
           && nid == 'mention_' + (isReply ? d.commentId : d.postId) + '_' + d.recipientId
           && text.authorId == uid()
-          && text.body.split('@').size() <= 11
-          && text.body.lower().matches('(?s)(.*[^a-z0-9_])?@' + get(doc(/users/$(d.recipientId))).data.username + '([^a-z0-9_].*)?');
+          && names(text.body, d.recipientId);
       }
     }
 
@@ -550,13 +600,198 @@ service cloud.firestore {
         allow read: if signedIn() && uid() in get(doc(/conversations/$(cid))).data.members;
         allow create: if signedIn()
           && uid() in getAfter(doc(/conversations/$(cid))).data.members
-          && request.resource.data.keys().hasOnly(['senderId', 'body', 'createdAt'])
+          && request.resource.data.keys().hasOnly(['senderId', 'body', 'createdAt', 'media', 'mediaIds'])
           && request.resource.data.senderId == uid()
-          && validText(request.resource.data.body, 2000)
+          && messageOk(request.resource.data)
           && request.resource.data.createdAt == request.time
           && canAct() && tookTurn('message', mid)
           && !blocked(otherMember(getAfter(doc(/conversations/$(cid))).data.members));
       }
+    }
+
+    // ─── Communities ───────────────────────────────────────────────────────
+    // communities/<id> holds the details, and each room's latest message time.
+    // Its owner is ownerId; "mod" on a membership makes someone a moderator of
+    // that community only. Anyone signed in can read an open community. A
+    // private one is for its members, and joining it takes an invite.
+    function membership(cid, who) { return doc(/communityMembers/$(cid + '_' + who)); }
+    function community(cid) { return get(doc(/communities/$(cid))).data; }
+    function inCommunity(cid) { return exists(membership(cid, uid())); }
+    function owns(cid) { return community(cid).ownerId == uid(); }
+    function runs(cid) { return owns(cid) || (inCommunity(cid) && get(membership(cid, uid())).data.mod == true); }
+    function canSee(cid) { return exists(doc(/communities/$(cid))) && (community(cid).open || inCommunity(cid)); }
+    // Who can be removed: never the owner, and only the owner removes a moderator.
+    function canRemove(cid, who) {
+      return runs(cid) && who != community(cid).ownerId
+        && (owns(cid) || !exists(membership(cid, who)) || get(membership(cid, who)).data.mod == false);
+    }
+
+    match /communities/{cid} {
+      allow get: if signedIn() && (resource == null || resource.data.open == true || inCommunity(cid));
+      allow list: if signedIn() && resource.data.open == true;
+
+      function detailsOk(d) {
+        return validText(d.name, 40) && d.about is string && d.about.size() <= 200 && d.open is bool
+          && d.dye in ['woad', 'iron', 'moss', 'walnut', 'orchil', 'madder', 'weld', 'ochre'];
+      }
+      // A deleted community's id is never used again, so nobody can bring one back to read it.
+      allow create: if canAct() && !exists(doc(/goneCommunities/$(cid)))
+        && request.resource.data.keys().hasOnly(['name', 'about', 'dye', 'open', 'ownerId', 'createdAt', 'members', 'last'])
+        && detailsOk(request.resource.data)
+        && request.resource.data.ownerId == uid() && request.resource.data.createdAt == request.time
+        && request.resource.data.members == 1 && request.resource.data.last == {}
+        && existsAfter(membership(cid, uid())) && tookTurn('community', cid);
+
+      allow update: if signedIn() && (details() || handOver() || someoneJoined() || someoneLeft() || messageSent() || roomGone());
+      function changed(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+      function details() {
+        return changed(['name', 'about', 'dye', 'open']) && resource.data.ownerId == uid() && !suspended() && detailsOk(request.resource.data);
+      }
+      function handOver() {
+        return changed(['ownerId']) && resource.data.ownerId == uid() && exists(membership(cid, request.resource.data.ownerId));
+      }
+      // The count moves by one, with the membership it names in "change".
+      function someoneJoined() {
+        let who = membership(cid, request.resource.data.change);
+        return changed(['members', 'change']) && request.resource.data.members == resource.data.members + 1
+          && !exists(who) && existsAfter(who);
+      }
+      function someoneLeft() {
+        let who = membership(cid, request.resource.data.change);
+        return changed(['members', 'change']) && request.resource.data.members == resource.data.members - 1
+          && exists(who) && !existsAfter(who);
+      }
+      // "last" only ever moves for the one room named in "lastRoom".
+      function onlyLastRoom() {
+        return request.resource.data.last.diff(resource.data.last).affectedKeys().hasOnly([request.resource.data.lastRoom]);
+      }
+      function messageSent() {
+        let d = request.resource.data;
+        return changed(['last', 'lastRoom', 'lastId']) && onlyLastRoom() && d.last[d.lastRoom] == request.time
+          && !exists(doc(/communities/$(cid)/rooms/$(d.lastRoom)/messages/$(d.lastId)))
+          && getAfter(doc(/communities/$(cid)/rooms/$(d.lastRoom)/messages/$(d.lastId))).data.authorId == uid();
+      }
+      function roomGone() {
+        let d = request.resource.data;
+        return changed(['last', 'lastRoom']) && onlyLastRoom() && !(d.lastRoom in d.last) && runs(cid)
+          && !existsAfter(doc(/communities/$(cid)/rooms/$(d.lastRoom)));
+      }
+      allow delete: if signedIn() && existsAfter(doc(/goneCommunities/$(cid)))
+        && (resource.data.ownerId == uid()
+            || (isMod() && logged(getAfter(doc(/goneCommunities/$(cid))).data.actionId, 'remove_community', cid)));
+
+      match /rooms/{rid} {
+        allow read: if signedIn() && canSee(cid);
+        // The first room is made in the same write as the community.
+        allow create: if signedIn() && roomOk(request.resource.data)
+          && (exists(doc(/communities/$(cid))) ? runs(cid) && !suspended() : getAfter(doc(/communities/$(cid))).data.ownerId == uid());
+        allow update: if signedIn() && runs(cid) && !suspended() && roomOk(request.resource.data);
+        allow delete: if signedIn() && runs(cid);
+        function roomOk(d) {
+          return d.keys().hasOnly(['name', 'about', 'order', 'modsOnly']) && rid.matches('^[A-Za-z0-9]{1,40}$')
+            && validText(d.name, 30) && d.about is string && d.about.size() <= 120
+            && d.order is int && d.modsOnly is bool;
+        }
+
+        match /messages/{mid} {
+          allow read: if signedIn() && canSee(cid);
+          allow create: if canAct() && inCommunity(cid) && newMessage(request.resource.data);
+          function newMessage(d) {
+            let after = getAfter(doc(/communities/$(cid))).data;
+            return d.authorId == uid() && d.createdAt == request.time
+              && d.keys().hasOnly(['authorId', 'body', 'createdAt', 'replyTo', 'media', 'mediaIds'])
+              && messageOk(d) && (!('replyTo' in d) || (d.replyTo is string && d.replyTo.size() <= 40))
+              && (get(doc(/communities/$(cid)/rooms/$(rid))).data.modsOnly == false || runs(cid))
+              && after.lastId == mid && after.lastRoom == rid && after.last[rid] == request.time
+              && tookTurn('message', mid);
+          }
+          allow update: if canAct() && inCommunity(cid) && (reworded() || reacted());
+          function reworded() {
+            let d = request.resource.data;
+            return resource.data.authorId == uid() && d.diff(resource.data).affectedKeys().hasOnly(['body', 'editedAt'])
+              && d.editedAt == request.time && d.body is string && d.body.size() <= 2000
+              && (d.body.trim().size() >= 1 || 'media' in d);
+          }
+          // reactions is { person: reaction }: one each, and only your own to change.
+          function reacted() {
+            let now = request.resource.data.get('reactions', {});
+            return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions'])
+              && now.diff(resource.data.get('reactions', {})).affectedKeys().hasOnly([uid()])
+              && now.get(uid(), 'like') in ['like', 'love', 'laugh', 'wow', 'sad', 'fire'];
+          }
+          allow delete: if signedIn() && (resource.data.authorId == uid() || runs(cid)
+            || (isMod() && getAfter(doc(/removedMessages/$(mid))).data.at == request.time));
+        }
+      }
+    }
+    // Everything one person has written in messages: for closing an account, and
+    // so the media Worker can tell which of their files are in use.
+    match /{path=**}/messages/{mid} {
+      allow list: if signedIn() && resource.data.authorId == uid();
+      allow list: if signedIn() && resource.data.senderId == uid();
+    }
+    match /goneCommunities/{cid} {
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['at', 'actionId'])
+        && request.resource.data.at == request.time
+        && exists(doc(/communities/$(cid))) && !existsAfter(doc(/communities/$(cid)));
+    }
+    // Written when one of RUNE's moderators takes a message down. The words stay in the report.
+    match /removedMessages/{mid} {
+      allow create: if isMod() && request.resource.data.keys().hasOnly(['at', 'actionId'])
+        && request.resource.data.at == request.time && logged(request.resource.data.actionId, 'remove_message', mid);
+    }
+
+    match /communityMembers/{id} {
+      allow get: if signedIn() && (resource == null || resource.data.uid == uid() || canSee(resource.data.communityId));
+      allow list: if signedIn() && resource.data.uid == uid();
+      allow list: if signedIn() && canSee(resource.data.communityId);
+      allow create: if canAct() && newMember(request.resource.data);
+      function newMember(d) {
+        let cid = d.communityId;
+        let after = getAfter(doc(/communities/$(cid))).data;
+        return d.keys().hasOnly(['communityId', 'uid', 'mod', 'joinedAt', 'seen', 'invite'])
+          && d.uid == uid() && id == cid + '_' + uid() && d.mod == false && d.joinedAt == request.time && d.seen == {}
+          && (exists(doc(/communities/$(cid)))
+              ? after.change == uid() && after.members == community(cid).members + 1
+                && !exists(doc(/communityBans/$(cid + '_' + uid())))
+                && (community(cid).open || get(doc(/communityInvites/$(d.invite))).data.communityId == cid)
+              : after.ownerId == uid());
+      }
+      allow update: if signedIn()
+        && ((resource.data.uid == uid() && onlyChanges('seen') && request.resource.data.seen is map && request.resource.data.seen.size() <= 100)
+         || (onlyChanges('mod') && request.resource.data.mod is bool && owns(resource.data.communityId) && resource.data.uid != uid()));
+      function onlyChanges(key) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly([key]); }
+      // Owners hand the community over, or delete it, before they can leave.
+      allow delete: if signedIn() && left(resource.data.communityId, resource.data.uid);
+      function left(cid, who) {
+        return !exists(doc(/communities/$(cid))) || !existsAfter(doc(/communities/$(cid))) ? who == uid()
+          : (who == uid() ? community(cid).ownerId != uid() : canRemove(cid, who))
+            && getAfter(doc(/communities/$(cid))).data.change == who
+            && getAfter(doc(/communities/$(cid))).data.members == community(cid).members - 1;
+      }
+    }
+    // Whoever has the code can join, so only the people running a community can list them.
+    match /communityInvites/{code} {
+      allow get: if signedIn();
+      allow list: if signedIn() && runs(resource.data.communityId);
+      allow create: if canAct() && code.matches('^[A-Za-z0-9]{12}$')
+        && request.resource.data.keys().hasOnly(['communityId', 'name', 'dye', 'createdBy', 'createdAt'])
+        && request.resource.data.createdBy == uid() && request.resource.data.createdAt == request.time
+        && runs(request.resource.data.communityId)
+        && request.resource.data.name == community(request.resource.data.communityId).name
+        && request.resource.data.dye == community(request.resource.data.communityId).dye;
+      allow delete: if signedIn() && runs(resource.data.communityId);
+    }
+    match /communityBans/{id} {
+      allow read: if signedIn() && runs(resource.data.communityId);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['communityId', 'uid', 'by', 'createdAt'])
+        && id == request.resource.data.communityId + '_' + request.resource.data.uid
+        && request.resource.data.by == uid() && request.resource.data.createdAt == request.time
+        && request.resource.data.uid != uid()
+        && canRemove(request.resource.data.communityId, request.resource.data.uid)
+        && !existsAfter(membership(request.resource.data.communityId, request.resource.data.uid));
+      allow delete: if signedIn() && runs(resource.data.communityId);
     }
 
     // ─── Likes ─────────────────────────────────────────────────────────────

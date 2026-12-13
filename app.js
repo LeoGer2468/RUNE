@@ -20,7 +20,8 @@ const LIMITS = {
   reply: { gap: 3, newCap: 20, cap: 100, min: 20, word: "replies" },
   message: { gap: 0, newCap: 300, cap: 300, word: "messages" },
   follow: { gap: 0, newCap: 20, cap: 60, word: "follows" },
-  report: { gap: 3, newCap: 20, cap: 20, word: "reports" }
+  report: { gap: 3, newCap: 20, cap: 20, word: "reports" },
+  community: { gap: 5, newCap: 2, cap: 5, word: "new communities" }
 };
 const REASONS = { // ids must match reportOk() in firestore.rules
   spam: "Spam or repeated posting", harassment: "Harassment or threats", hate: "Hate or discrimination", violence: "Violence or incitement",
@@ -40,6 +41,12 @@ const CLIP_MAX_SECONDS = 60;
 const CLIP_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
 // Delivery URLs saved with posts: .../<cloud>/<image|video>/upload/[<mp4 version>/]v<n>/rune/<uid>/<id>.<ext>
 const MEDIA_URL_RE = /^(https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/(image|video)\/upload\/)(?:[a-z0-9_,]+\/)?(v\d+\/(rune\/[A-Za-z0-9]{1,128}\/[a-f0-9]{32}))\.(?:jpg|png|webp|mp4|webm)$/;
+// Anything else people can attach, by ending. Must match FILES in the Worker and fileOk() in firestore.rules.
+const FILES = ["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "zip", "mp3", "wav", "ogg", "m4a", "flac"];
+const SOUNDS = ["mp3", "wav", "ogg", "m4a", "flac"];
+const FILE_MAX_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHED = 4;
+const FILE_URL_RE = /^https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/raw\/upload\/v\d+\/(rune\/[A-Za-z0-9]{1,128}\/[a-f0-9]{32}\.([a-z0-9]{2,4}))$/;
 // Versions Cloudinary makes of a file. Each one counts towards the monthly
 // allowance the first time, so there are only these three.
 const POSTER = "c_limit,q_auto,so_0,w_720"; // a clip's first frame; must match the Worker
@@ -90,6 +97,9 @@ let saved = new Map();      // post id -> when I saved it
 const quoted = new Map();   // id -> a post that another post quotes, or null if it's gone
 let pendingQuote = "";      // the post being quoted in the composer
 const olderPages = [];      // one function per "Older posts" button
+let hall = null;            // communities.js, loaded after signing in
+let chatFiles = [];         // files attached to a message being written
+const shownMedia = new Map(); // id -> a post or message on the page, for the photo viewer
 
 /* ─── Icons and marks ─────────────────────────────────────────────────── */
 // RUNE's own icons, on a 24px grid, and they follow the same rule as the marks
@@ -99,6 +109,14 @@ const ICONS = {
   explore: "M12 2l10 10-10 10L2 12zM15.5 8.5L13.5 13.5 8.5 15.5 10.5 10.5z",
   channels: "M3 7l4.5-2.5v13L3 20zM9.8 7l4.5-2.5v13L9.8 20zM16.6 7l4.5-2.5v13L16.6 20z",
   clips: "M6 3v18l14-9z",
+  communities: "M3 21V9l5-5 4 4 4-4 5 5v12M9 21v-7l3-3 3 3v7",
+  room: "M9 4L7 20M17 4l-2 16M4 10l17-2M3 16l17-2",
+  file: "M5 3l9 2 5 5v11L5 19zM14 5v5h5",
+  attach: "M19 10l-8 9-5-1-1-5 9-9 4 1 1 4-8 8-3-2 6-6",
+  react: "M12 2.5l8.5 5v9L12 21.5 3.5 16.5v-9zM9 9v2.5M15 9v2.5M8 14.5l4 2.5 4-2.5",
+  plus: "M12 4v16M4.5 14.5l15-5",
+  door: "M6 21V5l9-3v19zM12 11v3M18 5v14",
+  crown: "M4 19V7l4.5 5L12 4l3.5 8L20 7v12",
   live: "M12 9l3 3-3 3-3-3zM7 5l-5 7 5 7M17 5l5 7-5 7",
   dms: "M3 8.5L12 3l9 5.5v9L12 21l-9-3.5zM3 8.5l9 6 9-6",
   bell: "M12 4l6 5v6l3 3.5-9 2.5-9-2.5L6 15V9zM12 4V1.5",
@@ -359,6 +377,9 @@ async function boot() {
       suspension = null;
       saved = new Map();
       quoted.clear();
+      shownMedia.clear();
+      dropChatFiles();
+      hall?.stop();
       commentCache.clear();
       postCache.clear();
       shownRoute = null;
@@ -391,8 +412,9 @@ async function enterApp(user) {
     if (!snap.exists()) throw new Error("profile missing");
     me = { id: user.uid, email: user.email, ...snap.data() };
     profiles.set(me.id, me);
-    await Promise.all([loadChannels(), loadFollowing(), loadSafety(), loadSaved()]);
+    [hall] = await Promise.all([import("./communities.js"), loadChannels(), loadFollowing(), loadSafety(), loadSaved()]);
     startGlobalListeners();
+    hall.start();
     showApp();
     startMedia();
   } catch (e) {
@@ -466,7 +488,7 @@ function setBadge(name, n) {
     el.textContent = n > 99 ? "99+" : n ? String(n) : "";
     el.hidden = !n;
   });
-  const label = { dms: "unread conversations", notifications: "unread notifications" }[name];
+  const label = { dms: "unread conversations", notifications: "unread notifications", communities: "with something new" }[name];
   $$(`[data-page="${name}"][data-label]`).forEach((el) => {
     el.setAttribute("aria-label", n ? `${el.dataset.label}, ${n} ${label}` : el.dataset.label);
   });
@@ -689,7 +711,7 @@ function footerHTML(inApp) {
   const links = (title, items) => `<nav aria-label="${title}"><h2>${title}</h2>${items.map(([path, label]) => `<a href="#/${path}">${label}</a>`).join("")}</nav>`;
   return `<div class="footer-in">
     <div class="footer-brand"><a href="#/" class="wordmark-link" aria-label="RUNE home"><svg class="wordmark" aria-hidden="true"><use href="#wordmark"/></svg></a><p>An independent place to post, read and wander.</p></div>
-    ${links("Platform", [["about", "About RUNE"], ...(inApp ? [["explore", "Explore"], ["channels", "Channels"]] : []), ["help", "Help and support"]])}
+    ${links("Platform", [["about", "About RUNE"], ...(inApp ? [["explore", "Explore"], ["channels", "Channels"], ["communities", "Communities"]] : []), ["help", "Help and support"]])}
     ${links("Legal", [["terms", "Terms of Service"], ["privacy", "Privacy Policy"], ["guidelines", "Community Guidelines"], ["cookies", "Cookie Policy"], ["copyright", "Copyright Policy"]])}
     ${links("Organization", [["shards", "About SHaRDS"], ["contact", "Contact"]])}
     <p class="footer-base"><span>© ${new Date().getFullYear()} RUNE</span><a href="#/shards">RUNE is a product of SHaRDS.</a></p>
@@ -812,6 +834,7 @@ function renderSideChannels() {
         return `<a class="side-channel${here ? " active" : ""}" href="#/c/${c.id}" title="${escapeHTML(c.name)}"${here ? ' aria-current="page"' : ""}>${channelTile(c)}<span class="nav-text">${escapeHTML(c.name)}</span></a>`;
       }).join("")}`
     : "";
+  if (hall) $("#side-channels").insertAdjacentHTML("beforeend", hall.sideHTML());
 }
 
 /* ─── Right rail (wide screens only) ──────────────────────────────────── */
@@ -843,7 +866,7 @@ async function renderRail(section) {
 }
 railQuery.addEventListener("change", () => me && renderRail(currentRoute().section));
 
-const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", dms: "/dms", saved: "/saved", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
+const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", communities: "/communities", dms: "/dms", saved: "/saved", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
 
 $$("#app [data-page]").forEach((btn) =>
   btn.addEventListener("click", (e) => {
@@ -875,9 +898,10 @@ const renderLost = async () => empty("Nothing lives here", "The address might be
 async function renderPage(restoreTo = 0) {
   const token = ++renderToken;
   stopListeners();
+  dropChatFiles();
   const { section, arg, sub } = currentRoute();
   const ownProfile = section === "u" && arg === me.username;
-  const navKey = section === "c" ? "channels" : section === "u" ? (ownProfile ? "profile" : "") : section === "p" ? "" : section;
+  const navKey = section === "c" ? "channels" : section === "u" ? (ownProfile ? "profile" : "") : section === "p" ? "" : section === "join" ? "communities" : section;
   $$(".nav-item[data-page], .tab-item[data-page], .sidebar-bottom [data-page]").forEach((b) => {
     const on = b.dataset.page === navKey;
     b.classList.toggle("active", on);
@@ -885,17 +909,19 @@ async function renderPage(restoreTo = 0) {
   });
   renderSideChannels();
   renderRail(section);
-  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", dms: "Messages", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
+  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", communities: "Communities", join: "An invitation", dms: "Messages", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
   const channelName = section === "c" && channels.find((c) => c.id === arg)?.name;
   document.title = `${section === "u" && arg ? "@" + arg : section === "t" && arg ? "#" + arg : channelName || titles[section] || "Nothing here"} on RUNE`;
+  $("#layout").classList.toggle("thread", !!(section === "dms" ? arg : section === "communities" && sub));
   $("#layout").dataset.section = PUBLIC_PAGES.has(section) ? "doc" : section;
-  $("#layout").classList.toggle("wide", section === "dms" || (section === "clips" && !!arg && !!mediaBase));
+  $("#layout").classList.toggle("wide", section === "dms" || (section === "communities" && !!arg) || (section === "clips" && !!arg && !!mediaBase));
 
   // Show a loading line only if the page takes a moment.
   const slow = setTimeout(() => { if (token === renderToken) $("#page-content").innerHTML = skeleton(section, arg); }, 180);
   const pages = {
     home: renderHome, explore: renderExplore, channels: renderChannels, c: () => renderChannel(arg),
     u: () => (sub === "followers" || sub === "following" ? renderPeople(arg, sub) : renderProfile(arg)), t: () => renderTag(arg), saved: renderSaved, p: () => renderPost(arg), live: renderLive, clips: () => renderClips(arg),
+    communities: () => hall.renderCommunities(arg, sub), join: () => hall.renderJoin(arg),
     dms: () => renderDMs(arg), notifications: renderNotifications, settings: renderSettings, moderation: () => renderModeration(arg)
   };
   // A page returns its HTML, or { html, after } when it needs to run code once shown.
@@ -984,6 +1010,10 @@ function authorOf(p) {
 
 // A media item ready to show, or null if its URL isn't one of ours.
 function readMedia(m) {
+  if (m?.type === "file") {
+    const match = typeof m.url === "string" && FILE_URL_RE.exec(m.url);
+    return match && match[1] === m.id && FILES.includes(match[2]) ? { ...m, ending: match[2] } : null;
+  }
   const match = typeof m?.url === "string" && MEDIA_URL_RE.exec(m.url);
   return match && match[2] === m.type && match[4] === m.id ? { ...m, root: match[1], path: match[3] } : null;
 }
@@ -992,20 +1022,48 @@ const photoSrc = (m, version) => `${m.root}${version}/${m.path}`;
 const posterSrc = (m) => `${m.root}${POSTER}/${m.path}.jpg`;
 const dims = (m) => (Number.isInteger(m.w) && Number.isInteger(m.h) && m.w > 0 && m.h > 0 ? `width="${m.w}" height="${m.h}"` : "");
 
+// What to call a post or message that has no words of its own.
+function wordless(p) {
+  const media = p.media || [];
+  if (media.some((m) => m.type === "file")) return media.length === 1 ? media[0].name : plural(media.length, "file");
+  return p.kind === "clip" || media[0]?.type === "video" ? "A clip" : media.length === 1 ? "A photo" : "Photos";
+}
+const fileSize = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+
+// Everything attached to a post or a message (p needs an id and media).
 function mediaHTML(p) {
   const media = validMedia(p);
-  if (!media.length) {
-    // The media is in a form this version of RUNE doesn't recognise.
-    return Array.isArray(p.media) && p.media.length ? `<p class="media-missing">This post has ${p.kind === "clip" ? "a clip" : "photos"} that won't open here.</p>` : "";
-  }
-  if (p.kind === "clip" || media[0].type === "video") {
-    const m = media[0];
+  // Some of it may be in a form this version of RUNE doesn't recognise.
+  if (!media.length) return Array.isArray(p.media) && p.media.length ? `<p class="media-missing">Something is attached here that won't open.</p>` : "";
+  const photos = media.filter((m) => m.type === "image"), clips = media.filter((m) => m.type === "video"), files = media.filter((m) => m.type === "file");
+  if (photos.length) shownMedia.set(p.id, photos);
+  return `${photos.length ? `<div class="post-media photos n${photos.length}">${photos
+    .map((m, i) => `<a href="${escapeHTML(m.url)}" target="_blank" rel="noopener" data-photo="${p.id}/${i}" aria-label="Open photo ${i + 1} of ${photos.length}${m.alt ? ": " + escapeHTML(m.alt) : ""}"><img src="${escapeHTML(photoSrc(m, photos.length === 1 ? PHOTO_LARGE : PHOTO_SMALL))}" ${dims(m)} alt="${escapeHTML(m.alt || "")}" loading="lazy" decoding="async"></a>`)
+    .join("")}</div>` : ""}${clips
     // No autoplay and no loop: clips play when you press play, and stop at the end.
-    return `<div class="post-media clip${m.h > m.w ? " portrait" : ""}"><video src="${escapeHTML(m.url)}" poster="${escapeHTML(posterSrc(m))}" ${dims(m)} controls playsinline preload="none"></video></div>`;
+    .map((m) => `<div class="post-media clip${m.h > m.w ? " portrait" : ""}"><video src="${escapeHTML(m.url)}" poster="${escapeHTML(posterSrc(m))}" ${dims(m)} controls playsinline preload="none"></video></div>`)
+    .join("")}${files.length ? `<div class="files">${files.map(fileHTML).join("")}</div>` : ""}`;
+}
+function fileHTML(m) {
+  const name = escapeHTML(m.name || `file.${m.ending}`);
+  return `<div class="file${SOUNDS.includes(m.ending) ? " sound" : ""}"><a class="file-link" href="${escapeHTML(m.url)}" target="_blank" rel="noopener" data-save-file="${name}" title="Download ${name}">
+    <span class="file-kind" aria-hidden="true">${icon("file")}<b>${m.ending}</b></span><span class="file-text"><strong>${name}</strong><small>${fileSize(m.bytes)}</small></span></a>${SOUNDS.includes(m.ending) ? `<audio src="${escapeHTML(m.url)}" controls preload="none" aria-label="${name}"></audio>` : ""}</div>`;
+}
+// Files are stored under a random name. Fetching one first lets it be saved under its own.
+async function saveFile(link) {
+  try {
+    const res = await fetch(link.href);
+    if (!res.ok) throw new Notice("That file can't be downloaded right now.");
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = link.dataset.saveFile;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) {
+    if (e instanceof Notice) return fail(e);
+    open(link.href, "_blank", "noopener"); // it still opens, only without its name
   }
-  return `<div class="post-media photos n${media.length}">${media
-    .map((m, i) => `<a href="${escapeHTML(m.url)}" target="_blank" rel="noopener" data-photo="${p.id}/${i}" aria-label="Open photo ${i + 1} of ${media.length}${m.alt ? ": " + escapeHTML(m.alt) : ""}"><img src="${escapeHTML(photoSrc(m, media.length === 1 ? PHOTO_LARGE : PHOTO_SMALL))}" ${dims(m)} alt="${escapeHTML(m.alt || "")}" loading="lazy" decoding="async"></a>`)
-    .join("")}</div>`;
 }
 
 // A long post whose first line is short is shown with that line as its title.
@@ -1031,7 +1089,7 @@ function quoteHTML(id, link = true) {
   if (isHidden(q.authorId)) return `<p class="quote gone">This quotes someone you've hidden.</p>`;
   const a = authorOf(q);
   const c = channels.find((x) => x.id === q.channelId);
-  const words = q.body || (q.kind === "clip" ? "A clip" : "Photos");
+  const words = q.body || wordless(q);
   const tag = link ? "a" : "div";
   return `<${tag} class="quote${c ? ` dye-${c.dye}` : ""}"${link ? ` href="#/p/${q.id}"` : ""}>
     <span class="quote-who">${avatar(a, "sm")}<strong>${escapeHTML(a.displayName)}</strong> <span>@${escapeHTML(a.username)}</span></span>
@@ -1185,13 +1243,14 @@ function renderComposerQuote() {
   box.innerHTML = pendingQuote ? `${quoteHTML(pendingQuote, false)}<button type="button" class="media-remove" data-remove-quote aria-label="Remove the quoted post" title="Remove">${icon("close")}</button>` : "";
 }
 
+const ATTACHABLE = [...PHOTO_TYPES, ...CLIP_TYPES, ...FILES.map((x) => "." + x)];
 function composerHTML({ channelId, clipsOnly }) {
-  const accept = (clipsOnly ? CLIP_TYPES : [...PHOTO_TYPES, ...CLIP_TYPES]).join(",");
+  const accept = (clipsOnly ? CLIP_TYPES : ATTACHABLE).join(",");
   // The attach button only exists when a media server is configured.
   const attach = mediaBase && mediaStatus?.uploads === "paused"
-    ? `<span class="composer-hint">Photos and clips are on hold for now. Words still work.</span>`
+    ? `<span class="composer-hint">Uploads are on hold for now. Words still work.</span>`
     : mediaBase
-    ? `<label class="attach-button">${icon(clipsOnly ? "clips" : "image")}<span>${clipsOnly ? "Choose a video" : "Photo or video"}</span>
+    ? `<label class="attach-button">${icon(clipsOnly ? "clips" : "attach")}<span>${clipsOnly ? "Choose a video" : "Photo, video or file"}</span>
         <input type="file" id="media-input" class="visually-hidden" accept="${accept}" ${clipsOnly ? "" : "multiple"}></label>`
     : "";
   const selected = channelId || "general";
@@ -1229,8 +1288,8 @@ $$("dialog").forEach((d) => d.addEventListener("click", (e) => {
 /* ─── Photo viewer ────────────────────────────────────────────────────── */
 let viewing = null; // { photos, i }
 function openViewer(postId, i) {
-  const photos = validMedia(postCache.get(postId) || {});
-  if (!photos[i]) return false;
+  const photos = shownMedia.get(postId);
+  if (!photos?.[i]) return false;
   viewing = { photos, i };
   showPhoto();
   $("#viewer").showModal();
@@ -1356,46 +1415,169 @@ function readVideo(file) {
   });
 }
 
+// Any file someone picks, drops or pastes, checked and ready to send.
+async function readAttachment(file) {
+  if (file.type.startsWith("image/")) return resizePhoto(file);
+  if (file.type.startsWith("video/")) return readVideo(file);
+  const ending = /\.([a-z0-9]+)$/i.exec(file.name)?.[1].toLowerCase();
+  if (!FILES.includes(ending)) throw new Error(ending ? `RUNE can't take .${ending.slice(0, 8)} files. Zipping it works.` : "RUNE can't take that kind of file.");
+  if (file.size > FILE_MAX_BYTES) throw new Error("That file is over 10 MB, which is the most RUNE can hold.");
+  if (!file.size) throw new Error("That file is empty.");
+  const name = file.name.length > 120 ? `${file.name.slice(0, 119 - ending.length)}.${ending}` : file.name;
+  return { blob: file, type: "application/octet-stream", kind: "file", ending, name, bytes: file.size, url: "" };
+}
+const letGo = (items) => items.forEach((m) => m.url && URL.revokeObjectURL(m.url));
+
+// A post holds one sort of thing: up to four photos, one video, or up to four files.
 async function addMedia(files) {
   composerError();
   const clipsOnly = "clipsOnly" in ($("#composer")?.dataset || {});
-  const videos = files.filter((f) => f.type.startsWith("video/"));
-  const photos = files.filter((f) => f.type.startsWith("image/"));
+  const sort = (f) => (f.type.startsWith("video/") ? "video" : f.type.startsWith("image/") ? "image" : "file");
+  const sorts = new Set(files.map(sort));
   try {
-    if (videos.length) {
-      if (videos.length > 1 || photos.length) throw new Error("A post holds up to four photos or one video, not both.");
-      const v = await readVideo(videos[0]);
-      pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
-      pendingMedia = [v];
-    } else if (photos.length && !clipsOnly) {
-      if (pendingMedia.some((m) => m.kind === "video")) {
-        pendingMedia.forEach((m) => URL.revokeObjectURL(m.url));
-        pendingMedia = [];
-      }
-      const room = MAX_PHOTOS - pendingMedia.length;
-      if (photos.length > room) throw new Error(`${MAX_PHOTOS} photos is the most a post can hold.`);
-      for (const f of photos) pendingMedia.push(await resizePhoto(f));
-    } else if (files.length) {
-      throw new Error(clipsOnly ? "Choose a video first." : "RUNE can't take that kind of file.");
-    }
+    if (!files.length) return;
+    const [kind] = sorts;
+    if (clipsOnly && kind !== "video") throw new Error("Choose a video first.");
+    if (sorts.size > 1) throw new Error("A post holds photos, one video, or files. Pick one sort.");
+    const keep = kind !== "video" && pendingMedia[0]?.kind === kind ? pendingMedia : [];
+    const most = kind === "video" ? 1 : MAX_ATTACHED;
+    if (files.length + keep.length > most) throw new Error(kind === "video" ? "One video to a post." : `${most} ${kind === "image" ? "photos" : "files"} is the most a post can hold.`);
+    const added = [];
+    for (const f of files) added.push(await readAttachment(f));
+    if (!keep.length) letGo(pendingMedia);
+    pendingMedia = [...keep, ...added];
   } catch (err) {
     composerError(err.message);
   }
   renderComposerMedia();
 }
 
+// One attached file, before it's sent. remove: the data attribute for its button.
+const thumbHTML = (m, i, remove) => `${m.kind === "video" ? `<video src="${m.url}" muted playsinline preload="metadata"></video>`
+  : m.kind === "file" ? `<span class="file-thumb"><span class="file-kind" aria-hidden="true">${icon("file")}<b>${m.ending}</b></span><span class="file-text"><strong>${escapeHTML(m.name)}</strong><small>${fileSize(m.bytes)}</small></span></span>`
+  : `<img src="${m.url}" alt="">`}
+  <button type="button" class="media-remove" data-${remove}="${i}" aria-label="Remove" title="Remove">${icon("close")}</button>`;
+
 function renderComposerMedia() {
   const box = $("#composer-media");
   if (!box) return;
-  box.hidden = !pendingMedia.length;
-  box.className = `composer-media${pendingMedia[0]?.kind === "video" ? " has-video" : ""}`;
+  const kind = pendingMedia[0]?.kind;
+  box.hidden = !kind;
+  box.className = `composer-media${kind === "video" ? " has-video" : kind === "file" ? " has-files" : ""}`;
   box.innerHTML = pendingMedia
-    .map((m, i) => `<div class="media-thumb">
-      ${m.kind === "video" ? `<video src="${m.url}" muted playsinline preload="metadata"></video>` : `<img src="${m.url}" alt="">`}
-      <button type="button" class="media-remove" data-remove-media="${i}" aria-label="Remove" title="Remove">${icon("close")}</button>
-      ${m.kind === "video" ? "" : `<input class="alt-input" data-alt="${i}" maxlength="500" value="${escapeHTML(m.alt || "")}" placeholder="Describe it" aria-label="Describe photo ${i + 1} for people who can't see it">`}
+    .map((m, i) => `<div class="media-thumb">${thumbHTML(m, i, "remove-media")}
+      ${m.kind === "image" ? `<input class="alt-input" data-alt="${i}" maxlength="500" value="${escapeHTML(m.alt || "")}" placeholder="Describe it" aria-label="Describe photo ${i + 1} for people who can't see it">` : ""}
     </div>`)
     .join("");
+}
+
+/* ─── Writing a message (direct messages and communities) ─────────────── */
+// The box at the bottom of a conversation. Only one is ever on the page.
+const chatBox = (placeholder, data) => `<form class="dm-composer" id="chat-form" ${data}>
+    <div class="chat-context" id="chat-context" hidden></div>
+    <div class="chat-files" id="chat-files" hidden></div>
+    <div class="chat-line">
+      ${mediaBase && mediaStatus?.uploads !== "paused" ? `<label class="icon-button chat-attach" title="Attach a photo, video or file">${icon("attach")}<input type="file" id="chat-input" class="visually-hidden" accept="${ATTACHABLE.join(",")}" multiple aria-label="Attach a photo, video or file"></label>` : ""}
+      <textarea id="chat-text" rows="1" maxlength="2000" placeholder="${placeholder}" aria-label="Write a message"></textarea>
+      <button class="primary" type="submit" aria-label="Send" title="Send">${icon("send")}</button>
+    </div>
+  </form>`;
+function dropChatFiles() {
+  letGo(chatFiles);
+  chatFiles = [];
+}
+function renderChatFiles() {
+  const box = $("#chat-files");
+  if (!box) return;
+  box.hidden = !chatFiles.length;
+  box.innerHTML = chatFiles.map((m, i) => `<div class="media-thumb">${thumbHTML(m, i, "remove-chat-file")}</div>`).join("");
+}
+async function addChatFiles(files) {
+  try {
+    if (files.length + chatFiles.length > MAX_ATTACHED) throw new Error(`${MAX_ATTACHED} files is the most a message can hold.`);
+    for (const f of files) {
+      const item = await readAttachment(f);
+      if (!$("#chat-text")) return letGo([item]); // they've moved on
+      chatFiles.push(item);
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+  renderChatFiles();
+  $("#chat-text")?.focus();
+}
+
+// Sends what's in the box. commit(body, attached) does the actual write;
+// attached is {} or { media, mediaIds }. Nothing is cleared unless it works.
+async function sendChat(form, commit, word = "That message didn't send.") {
+  const text = $("#chat-text"), btn = form.querySelector("[type=submit]");
+  const body = text.value.trim();
+  if (btn.disabled) return; // Enter was pressed while the last one was sending
+  if (!body && !chatFiles.length) return text.focus();
+  const items = [...chatFiles], uploaded = [];
+  btn.disabled = true;
+  form.classList.add("sending");
+  try {
+    checkMayAct();
+    await uploadAll(items, uploaded, (percent) => { text.placeholder = `Uploading ${percent}%`; });
+    await commit(body, uploaded.length ? { media: uploaded, mediaIds: uploaded.map((m) => m.id) } : {});
+    if (!form.isConnected) return;
+    text.value = "";
+    text.style.height = "auto";
+    dropChatFiles();
+    renderChatFiles();
+  } catch (e) {
+    deleteMedia(uploaded);
+    fail(e instanceof Error && !e.code && items.length && !(e instanceof Notice) ? new Notice(e.message) : e, word);
+  } finally {
+    btn.disabled = false;
+    form.classList.remove("sending");
+    text.placeholder = form.dataset.placeholder;
+    if (form.isConnected) text.focus();
+  }
+}
+
+// Files dropped on, or pasted into, whichever box is open.
+const takesFiles = (el) => mediaBase && (el.closest?.("#composer") ? addMedia : el.closest?.(".dm-pane")?.querySelector("#chat-input") ? addChatFiles : null);
+document.addEventListener("dragover", (e) => { if (e.dataTransfer?.types.includes("Files") && takesFiles(e.target)) e.preventDefault(); });
+document.addEventListener("drop", (e) => {
+  const take = e.dataTransfer?.files.length && takesFiles(e.target);
+  if (!take) return;
+  e.preventDefault();
+  take([...e.dataTransfer.files]);
+});
+document.addEventListener("paste", (e) => {
+  const take = e.clipboardData?.files.length && takesFiles(e.target);
+  if (!take) return;
+  e.preventDefault();
+  take([...e.clipboardData.files]);
+});
+
+// Updates a list in place, leaving items that haven't changed alone, so a video
+// keeps playing when something new arrives. entries: [key, html] pairs.
+function patchList(box, entries) {
+  const old = new Map([...box.children].filter((el) => el.dataset.key).map((el) => [el.dataset.key, el]));
+  $$(":scope > :not([data-key])", box).forEach((el) => el.remove());
+  let at = box.firstElementChild;
+  for (const [key, html] of entries) {
+    let el = old.get(key);
+    old.delete(key);
+    if (el?.sourceHTML !== html) {
+      const t = document.createElement("template");
+      t.innerHTML = html.trim();
+      const fresh = t.content.firstElementChild;
+      fresh.dataset.key = key;
+      fresh.sourceHTML = html;
+      if (el) {
+        if (at === el) at = fresh;
+        el.replaceWith(fresh);
+      } else box.insertBefore(fresh, at);
+      el = fresh;
+    }
+    if (el === at) at = at.nextElementSibling;
+    else box.insertBefore(el, at);
+  }
+  old.forEach((el) => el.remove());
 }
 
 // Talks to the media Worker as the signed-in person.
@@ -1410,14 +1592,14 @@ async function sendFile(item, onProgress) {
   return new Promise((resolve, reject) => {
     const failed = (message, retry) => reject(Object.assign(new Error(message), { retry }));
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", `${mediaBase}/upload`);
+    xhr.open("PUT", `${mediaBase}/upload${item.kind === "file" ? `?file=${item.ending}` : ""}`);
     xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     xhr.setRequestHeader("Content-Type", item.type);
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     xhr.onload = () => {
       let data = {};
       try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
-      const media = { id: data.id, url: data.url, type: item.kind, w: item.w, h: item.h };
+      const media = { id: data.id, url: data.url, type: item.kind, ...(item.kind === "file" ? { name: item.name, bytes: data.bytes } : { w: item.w, h: item.h }) };
       if (xhr.status === 201 && readMedia(media)) resolve(media);
       else failed(data.error || "The upload didn't finish. Try again.", data.retry ?? xhr.status >= 500);
     };
@@ -1438,11 +1620,24 @@ async function uploadFile(item, onProgress) {
   }
 }
 
+// Sends files one at a time, adding each to "uploaded" as it lands, so that a
+// failure part way leaves a list of what to take back.
+async function uploadAll(items, uploaded, onPercent) {
+  const total = items.reduce((sum, m) => sum + m.blob.size, 0);
+  let done = 0;
+  for (const m of items) {
+    const file = await uploadFile(m, (frac) => onPercent(Math.min(99, Math.round(((done + frac * m.blob.size) / total) * 100))));
+    done += m.blob.size;
+    if (m.alt?.trim()) file.alt = m.alt.trim();
+    uploaded.push(file);
+  }
+}
+
 // Best effort: the Worker refuses if a post still uses the file, and anything
 // missed here is picked up by the next clean-up.
 async function deleteMedia(media) {
   if (!mediaBase || !media.length) return;
-  const results = await Promise.allSettled(media.map((m) => mediaFetch(`/media/${m.type}/${m.id}`, "DELETE")));
+  const results = await Promise.allSettled(media.map((m) => mediaFetch(`/media/${m.type === "file" ? "raw" : m.type}/${m.id}`, "DELETE")));
   results.forEach((res) => (res.reason || !res.value.ok) && console.warn("Couldn't delete media", res.reason || res.value.status));
 }
 
@@ -1652,7 +1847,7 @@ async function toggleSave(btn) {
   }
 }
 
-const postKind = (p) => (!validMedia(p).length ? "writing" : p.kind === "clip" ? "clips" : "photos");
+const postKind = (p) => (!validMedia(p).length || p.kind === "files" ? "writing" : p.kind === "clip" ? "clips" : "photos");
 
 // The wall: recent posts as a mosaic. Photos and clips show themselves;
 // writing is set on its channel's colour.
@@ -1673,7 +1868,7 @@ function wallHTML() {
     if (kind === "writing") {
       const c = channels.find((x) => x.id === p.channelId) || channels[0];
       const { title, text } = p.body.length > LONG_POST ? splitTitle(p.body) : { title: "", text: p.body };
-      const words = title || text || (p.kind === "clip" ? "A clip" : "Photos");
+      const words = title || text || wordless(p);
       return `<a class="wall-tile words dye-${c.dye}${words.length > 110 ? " wide" : ""}${title ? " titled" : ""}" href="#/p/${p.id}">${mark(c.id)}<span class="wall-words">${escapeHTML(words.slice(0, 260))}</span>${foot}</a>`;
     }
     const media = validMedia(p)[0];
@@ -1831,7 +2026,7 @@ async function repliesHTML(person, self) {
     const p = posts.get(c.postId);
     const channel = channels.find((x) => x.id === p.channelId);
     const when = toDate(c.createdAt);
-    const words = p.body || (p.kind === "clip" ? "a clip" : "photos");
+    const words = p.body || wordless(p);
     return `<article class="reply-row${channel ? ` dye-${channel.dye}` : ""}"><span class="stave">${channel ? mark(channel.id) : ""}</span>
       <div><p class="reply-to">To <a href="#/p/${p.id}"><strong>${escapeHTML(authorOf(p).displayName)}</strong>: ${escapeHTML(words.length > 90 ? words.slice(0, 90) + "…" : words)}</a></p>
       <p class="reply-words">${richText(c.body)}</p><time datetime="${when.toISOString()}">${timeAgo(when)}</time></div></article>`;
@@ -2060,6 +2255,8 @@ async function saveProfile(form) {
 async function deleteAccount(password, say) {
   const { collection, collectionGroup, query, where, orderBy, getDocs, getDoc, doc, writeBatch, deleteDoc, increment, db } = fb;
   const user = fb.auth.currentUser, uid = me.id;
+  const running = hall.owned();
+  if (running.length) throw new Notice(`You run ${running.join(" and ")}. Hand ${running.length > 1 ? "them" : "it"} over, or delete ${running.length > 1 ? "them" : "it"}, then come back.`);
   try {
     await fb.reauthenticateWithCredential(user, fb.EmailAuthProvider.credential(user.email, password));
   } catch (e) {
@@ -2086,6 +2283,8 @@ async function deleteAccount(password, say) {
       await batch.commit();
       await deleteDoc(doc(db, "notifications", `like_${postId}_${uid}`)).catch(() => {});
     }
+    say("Leaving communities…");
+    await hall.leaveEverything();
     say("Deleting posts…");
     for (const d of await mine("posts", "authorId")) {
       await deleteDoc(d.ref);
@@ -2112,7 +2311,7 @@ async function deleteAccount(password, say) {
 function openDeleteAccount() {
   openSheet({
     title: "Delete your account",
-    intro: "Your profile, posts, replies, likes and follows are deleted, and your username becomes free for someone else. Messages you've sent stay with the people you sent them to. This can't be undone.",
+    intro: "Your profile, posts, replies, likes, follows and what you wrote in communities are deleted, and your username becomes free for someone else. Direct messages you've sent stay with the people you sent them to. This can't be undone.",
     fields: `<label for="delete-password">Password</label><input id="delete-password" name="password" type="password" autocomplete="current-password" required>`,
     submit: "Delete for good", danger: true,
     run: async ({ password }) => {
@@ -2198,7 +2397,7 @@ const shortcutsOn = () => { try { return localStorage.getItem("rune-shortcuts") 
 function setShortcuts(on) {
   try { on ? localStorage.removeItem("rune-shortcuts") : localStorage.setItem("rune-shortcuts", "off"); } catch { /* private window */ }
 }
-const GO_KEYS = { h: ["/", "Home"], e: ["/explore", "Explore"], c: ["/channels", "Channels"], n: ["/notifications", "Notifications"], m: ["/dms", "Messages"], s: ["/saved", "Saved"] };
+const GO_KEYS = { h: ["/", "Home"], e: ["/explore", "Explore"], c: ["/channels", "Channels"], o: ["/communities", "Communities"], n: ["/notifications", "Notifications"], m: ["/dms", "Messages"], s: ["/saved", "Saved"] };
 const POST_KEYS = { l: ["[data-like]", "Like it"], r: ["[data-comment-toggle]", "Reply"], q: ["[data-quote]", "Quote it"], b: ["[data-save]", "Save it"] };
 function showShortcuts() {
   const rows = (list) => `<dl class="keys">${list.map(([k, what]) => `<div><dt>${k.split(" ").map((x) => `<kbd>${x}</kbd>`).join(" ")}</dt><dd>${what}</dd></div>`).join("")}</dl>`;
@@ -2265,6 +2464,13 @@ async function renderNotifications() {
     if (c.exists()) replies.set(n.commentId, c.data().body);
   }));
 
+  // Messages in communities: what was said, if it's still there and still ours to read.
+  const said = new Map();
+  await Promise.all(notes.filter((n) => n.type === "room").map(async (n) => {
+    const m = await getDoc(doc(db, "communities", n.communityId, "rooms", n.roomId, "messages", n.messageId)).catch(() => null);
+    if (m?.exists()) said.set(n.messageId, m.data().body || wordless(m.data()));
+  }));
+
   // Likes on the same post share a line.
   const rows = [];
   const likesOn = new Map();
@@ -2276,23 +2482,26 @@ async function renderNotifications() {
   });
 
   const snippet = (text) => escapeHTML(text.length > 120 ? text.slice(0, 120) + "…" : text);
-  const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post" };
+  const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post", room: "wrote to you" };
   const items = rows.map((n) => {
     const actors = n.actors.map((id) => profiles.get(id) || GONE);
     const [actor] = actors;
     const strong = (p) => `<strong>${escapeHTML(p.displayName)}</strong>`;
     const who = actors.length === 1 ? strong(actor) : actors.length === 2 ? `${strong(actor)} and ${strong(actors[1])}` : `${strong(actor)} and ${actors.length - 1} others`;
     const post = posts.get(n.postId);
-    const link = n.type === "follow" ? `#/u/${encodeURIComponent(actor.username)}` : `#/p/${encodeURIComponent(n.postId)}`;
+    const link = n.type === "follow" ? `#/u/${encodeURIComponent(actor.username)}` : n.type === "room" ? `#/communities/${encodeURIComponent(n.communityId)}/${encodeURIComponent(n.roomId)}` : `#/p/${encodeURIComponent(n.postId)}`;
     let detail = "";
-    if (n.type !== "follow") {
+    if (n.type === "room") {
+      const place = hall.nameOf(n.communityId);
+      detail = `${said.has(n.messageId) ? `<p class="note-quote">${snippet(said.get(n.messageId))}</p>` : `<p class="note-snippet muted">That message is gone.</p>`}${place ? `<p class="note-snippet">In ${escapeHTML(place)}</p>` : ""}`;
+    } else if (n.type !== "follow") {
       if (replies.has(n.commentId)) detail = `<p class="note-quote">${snippet(replies.get(n.commentId))}</p>`;
-      const postText = post && (post.body || (post.kind === "clip" ? "A clip" : "Photos"));
+      const postText = post && (post.body || wordless(post));
       detail += post ? `<p class="${["mention", "quote"].includes(n.type) && !n.commentId ? "note-quote" : "note-snippet"}">${snippet(postText)}</p>` : `<p class="note-snippet muted">That post is gone.</p>`;
     }
     return `<li class="note${n.read ? "" : " unread"}">
       <a class="note-link" href="${link}">
-        <span class="note-kind${n.type === "like" ? " is-like" : ""}">${icon({ like: "heart", comment: "reply", follow: "user", mention: "pen", quote: "quote" }[n.type])}</span>
+        <span class="note-kind${n.type === "like" ? " is-like" : ""}">${icon({ like: "heart", comment: "reply", follow: "user", mention: "pen", quote: "quote", room: "communities" }[n.type])}</span>
         <div class="note-body">
           <span class="note-faces">${actors.slice(0, 6).map((p) => avatar(p, "sm")).join("")}</span>
           <p class="note-text">${who} ${SAID[n.type] || ""} <time datetime="${n.created.toISOString()}">${timeAgo(n.created)}</time></p>
@@ -2388,10 +2597,7 @@ async function renderDMs(username) {
       </header>
       <div class="dm-messages" id="dm-messages" aria-live="polite">${conv.exists() ? loading() : `<p class="dm-hello">${canWrite ? `You and ${escapeHTML(other.displayName)}, from the beginning.` : ""}</p>`}</div>
       ${canWrite
-        ? `<form class="dm-composer" id="dm-composer" data-to="${other.id}">
-            <textarea id="dm-text" rows="1" maxlength="2000" placeholder="Write to ${escapeHTML(other.displayName)}" aria-label="Write a message"></textarea>
-            <button class="primary" type="submit" aria-label="Send" title="Send">${icon("send")}</button>
-          </form>`
+        ? chatBox(`Write to ${escapeHTML(other.displayName)}`, `data-to="${other.id}" data-placeholder="Write to ${escapeHTML(other.displayName)}"`)
         : `<p class="dm-locked">${other.gone ? "This account has been deleted." : isBlocked ? `You've blocked @${escapeHTML(other.username)}. <button class="text-button" data-safety="unblock/${other.id}">Unblock</button>` : `You can write to @${escapeHTML(other.username)} once they follow you.`}</p>`}
     </section></div>`;
 
@@ -2399,11 +2605,13 @@ async function renderDMs(username) {
     html,
     after: (token) => {
       if (conv.exists()) watchThread(cid, other, token);
-      $("#dm-text")?.focus();
+      $("#chat-text")?.focus();
     }
   };
 }
 
+const dayHTML = (when) => `<p class="dm-day">${when.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</p>`;
+const clock = (when) => when.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 function watchThread(cid, other, token) {
   const { collection, query, orderBy, limitToLast, onSnapshot, doc, updateDoc, serverTimestamp, db } = fb;
   pageUnsubs.push(onSnapshot(
@@ -2415,18 +2623,20 @@ function watchThread(cid, other, token) {
       const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
       const msgs = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
       let prev = null;
-      box.innerHTML = msgs.map((m) => {
+      const entries = [];
+      msgs.forEach((m) => {
         const when = toDate(m.createdAt);
         const mine = m.senderId === me.id;
         const grouped = prev && prev.senderId === m.senderId && when - toDate(prev.createdAt) < 5 * 60 * 1000;
         const day = !prev || toDate(prev.createdAt).toDateString() !== when.toDateString();
         prev = m;
-        return `${day ? `<p class="dm-day">${when.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</p>` : ""}
-          <div class="dm-msg${mine ? " mine" : ""}${grouped && !day ? " grouped" : ""}">
-            <p>${richText(m.body)}</p>
-            <time datetime="${when.toISOString()}" title="${when.toLocaleString()}">${when.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</time>
-          </div>`;
-      }).join("") || `<p class="dm-hello">You and ${escapeHTML(other.displayName)}, from the beginning.</p>`;
+        if (day) entries.push([`day-${m.id}`, dayHTML(when)]);
+        entries.push([m.id, `<div class="dm-msg${mine ? " mine" : ""}${grouped && !day ? " grouped" : ""}">
+            ${mediaHTML(m)}${m.body ? `<p>${richText(m.body)}</p>` : ""}
+            <time datetime="${when.toISOString()}" title="${when.toLocaleString()}">${clock(when)}</time>
+          </div>`]);
+      });
+      patchList(box, entries.length ? entries : [["hello", `<p class="dm-hello">You and ${escapeHTML(other.displayName)}, from the beginning.</p>`]]);
       if (atBottom || msgs.at(-1)?.senderId === me.id || !box.dataset.scrolled) {
         box.scrollTop = box.scrollHeight;
         box.dataset.scrolled = "1";
@@ -2443,42 +2653,23 @@ function watchThread(cid, other, token) {
   ));
 }
 
-async function sendMessage(form) {
-  const text = $("#dm-text");
-  const body = text.value.trim();
-  if (!body) return text.focus();
+const sendMessage = (form) => sendChat(form, async (body, attached) => {
   const { doc, collection, getDoc, writeBatch, serverTimestamp, db } = fb;
   const otherId = form.dataset.to;
   const cid = conversationId(me.id, otherId);
   const convRef = doc(db, "conversations", cid);
-  const btn = form.querySelector("[type=submit]");
-  if (btn.disabled) return; // Enter was pressed while the last one was sending
-  btn.disabled = true;
-  try {
-    checkMayAct();
-    const existed = (await getDoc(convRef)).exists();
-    const msgRef = doc(collection(convRef, "messages"));
-    const addTurn = await takeTurn("message", msgRef.id);
-    const lastMessage = { body, senderId: me.id, at: serverTimestamp() };
-    const batch = writeBatch(db);
-    batch.set(msgRef, { senderId: me.id, body, createdAt: serverTimestamp() });
-    addTurn(batch);
-    if (existed) batch.update(convRef, { lastMessage, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
-    else batch.set(convRef, { members: [me.id, otherId].sort(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastMessage, readAt: { [me.id]: serverTimestamp() } });
-    await batch.commit();
-    text.value = "";
-    text.style.height = "auto";
-    if (!existed) {
-      const other = profiles.get(otherId);
-      watchThread(cid, other, renderToken);
-    }
-  } catch (e) {
-    fail(e, "That message didn't send.");
-  } finally {
-    btn.disabled = false;
-    text.focus();
-  }
-}
+  const existed = (await getDoc(convRef)).exists();
+  const msgRef = doc(collection(convRef, "messages"));
+  const addTurn = await takeTurn("message", msgRef.id);
+  const lastMessage = { body: body || wordless(attached), senderId: me.id, at: serverTimestamp() };
+  const batch = writeBatch(db);
+  batch.set(msgRef, { senderId: me.id, body, createdAt: serverTimestamp(), ...attached });
+  addTurn(batch);
+  if (existed) batch.update(convRef, { lastMessage, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
+  else batch.set(convRef, { members: [me.id, otherId].sort(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastMessage, readAt: { [me.id]: serverTimestamp() } });
+  await batch.commit();
+  if (!existed && form.isConnected) watchThread(cid, profiles.get(otherId), renderToken);
+});
 
 /* ─── Events (delegated once on the page container) ───────────────────── */
 const page = $("#app"); // covers the page, the side rail and the dialogs
@@ -2490,9 +2681,12 @@ page.addEventListener("click", (e) => {
     if (openViewer(postId, Number(i))) e.preventDefault();
     return;
   }
+  const file = e.target.closest("[data-save-file]");
+  if (file && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); return saveFile(file); }
   const t = e.target.closest("button");
   if (!t || t.disabled) return;
   const d = t.dataset;
+  if (hall?.onClick(t)) return;
   if ("historyBack" in d) history.length > 1 ? history.back() : go("/");
   else if (d.feed) { feedMode = d.feed; renderPage(); }
   else if (d.profileTab) { profileTab = d.profileTab; renderPage(); }
@@ -2528,9 +2722,13 @@ page.addEventListener("click", (e) => {
     t.disabled = true;
     (d.verify === "send" ? sendVerification() : checkVerified()).finally(() => (t.disabled = false));
   }
+  else if (d.removeChatFile) {
+    letGo(chatFiles.splice(Number(d.removeChatFile), 1));
+    renderChatFiles();
+  }
   else if (d.removeMedia) {
     const [m] = pendingMedia.splice(Number(d.removeMedia), 1);
-    if (m) URL.revokeObjectURL(m.url);
+    if (m) letGo([m]);
     composerError();
     renderComposerMedia();
   }
@@ -2563,6 +2761,11 @@ page.addEventListener("change", async (e) => {
     e.target.value = "";
     return addMedia(files);
   }
+  if (e.target.id === "chat-input") {
+    const files = [...e.target.files];
+    e.target.value = "";
+    return addChatFiles(files);
+  }
   if (e.target.name === "theme") return setTheme(e.target.value);
   if (e.target.id === "post-channel") return keepDraft();
   if (e.target.id === "shortcuts-toggle") return setShortcuts(e.target.checked);
@@ -2587,9 +2790,9 @@ page.addEventListener("keydown", (e) => {
     $("#composer").requestSubmit();
   }
   // In messages, Enter sends and Shift + Enter adds a new line.
-  if (e.target.id === "dm-text" && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+  if (e.target.id === "chat-text" && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    $("#dm-composer").requestSubmit();
+    e.target.form.requestSubmit();
   }
 });
 
@@ -2604,7 +2807,7 @@ page.addEventListener("submit", async (e) => {
     return pendingSearch ? go("/explore") : undefined;
   }
   if (f.id === "profile-form") return saveProfile(f);
-  if (f.id === "dm-composer") return sendMessage(f);
+  if (f.id === "chat-form") return f.dataset.to ? sendMessage(f) : hall.sendToRoom(f);
 
   if (f.id === "composer") {
     const text = $("#post-text");
@@ -2621,17 +2824,7 @@ page.addEventListener("submit", async (e) => {
     try {
       checkMayAct();
       if (items.length) await takeTurn("post", ref.id, body); // find out before uploading anything
-      // Upload files one at a time, showing overall progress on the button.
-      const total = items.reduce((s, m) => s + m.blob.size, 0);
-      let done = 0;
-      for (const m of items) {
-        const file = await uploadFile(m, (frac) => {
-          btn.textContent = `Uploading ${Math.min(99, Math.round(((done + frac * m.blob.size) / total) * 100))}%`;
-        });
-        done += m.blob.size;
-        if (m.alt?.trim()) file.alt = m.alt.trim();
-        uploaded.push(file);
-      }
+      await uploadAll(items, uploaded, (percent) => { btn.textContent = `Uploading ${percent}%`; });
       if (items.length) btn.textContent = "Publishing…";
       const post = {
         authorId: me.id, authorUsername: me.username, authorName: me.displayName,
@@ -2641,7 +2834,7 @@ page.addEventListener("submit", async (e) => {
       if (uploaded.length) {
         post.media = uploaded;
         post.mediaIds = uploaded.map((m) => m.id); // lets the Worker check that a file is in use
-        post.kind = uploaded[0].type === "video" ? "clip" : "photo";
+        post.kind = { video: "clip", image: "photo", file: "files" }[uploaded[0].type];
       }
       const tags = tagsIn(body);
       if (tags.length) post.tags = tags;
@@ -2717,9 +2910,11 @@ page.addEventListener("input", (e) => {
     $("#composer").classList.toggle("long", long);
     $("#char-count").textContent = left < 500 ? `${left} characters left` : long ? `Long post, ${readingTime(t.value)}` : "";
     $("#char-count").classList.toggle("warn", left < 500);
-  } else if (t.id === "dm-text") {
+  } else if (t.id === "chat-text") {
     t.style.height = "auto";
     t.style.height = Math.min(t.scrollHeight, 200) + "px";
+  } else if (t.id === "community-search") {
+    hall.filterOpen(t.value);
   } else if (t.id === "edit-bio") {
     $("#bio-count").textContent = `${t.value.length}/280`;
   } else if (t.id === "channel-search") {
@@ -3013,6 +3208,7 @@ async function changeFollow(btn) {
 // One shared menu. data-menu="post/<id>", "comment/<id>" or "person/<id>".
 let menuItems = [];
 function menuFor(kind, id) {
+  if (Object.hasOwn(hall.MENUS, kind)) return hall.MENUS[kind](id).filter(Boolean);
   const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : null;
   const person = kind === "person" ? profiles.get(id) : what && authorOf(what);
   if (!person) return [];
@@ -3050,7 +3246,7 @@ function openMenu(btn) {
   const [kind, id] = btn.dataset.menu.split("/");
   menuItems = menuFor(kind, id);
   if (!menuItems.length) return;
-  menu.innerHTML = menuItems.map((m, i) => `<button role="menuitem" class="${m.danger ? "danger" : ""}" data-menu-item="${i + 1}">${icon(m.icon)}<span>${m.label}</span></button>`).join("");
+  menu.innerHTML = menuItems.map((m, i) => `<button role="menuitem" class="${m.danger ? "danger" : ""}" data-menu-item="${i + 1}">${m.glyph ? `<span class="glyph" aria-hidden="true">${m.glyph}</span>` : icon(m.icon)}<span>${m.label}</span></button>`).join("");
   menu.opener = btn;
   menu.showPopover();
   placeMenu();
@@ -3121,13 +3317,13 @@ const radios = (name, options) => `<fieldset class="radio-list"><legend class="v
 
 /* ─── Reporting, blocking, muting ─────────────────────────────────────── */
 function openReport(kind, id) {
-  const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : null;
+  const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : kind === "person" ? null : hall.reported(kind, id);
   const targetUid = kind === "person" ? id : what.authorId;
   const person = profiles.get(targetUid) || authorOf(what);
-  const noun = { post: "this post", comment: "this reply", person: `@${escapeHTML(person.username)}` }[kind];
+  const noun = { post: "this post", comment: "this reply", message: "this message", community: "this community", person: `@${escapeHTML(person.username)}` }[kind];
   openSheet({
     title: `Report ${noun}`,
-    intro: `A moderator will read it. @${escapeHTML(person.username)} won't be told who sent it.`,
+    intro: `One of RUNE's moderators will read it. @${escapeHTML(person.username)} won't be told who sent it.`,
     fields: `${radios("reason", REASONS)}<label for="report-details">Anything that would help <span class="muted">(optional)</span></label><textarea id="report-details" name="details" rows="3" maxlength="1000"></textarea>`,
     submit: "Send report",
     run: async ({ reason, details }) => {
@@ -3202,6 +3398,7 @@ async function setSafety(what, uid, btn) {
 // it. Posts and replies are moved aside, not destroyed, so each can be undone.
 const ACTIONS = {
   remove_post: "Removed a post by", restore_post: "Put back a post by", remove_comment: "Removed a reply by", restore_comment: "Put back a reply by",
+  remove_message: "Removed a message by", remove_community: "Took down a community run by",
   suspend: "Suspended", unsuspend: "Lifted the suspension of", dismiss_report: "Took no action on a report about", reopen_report: "Reopened a report about"
 };
 function logAction(batch, action, { targetId, targetUid, postId = "", reportId = "", reason }) {
@@ -3260,6 +3457,7 @@ async function setSuspension(uid, days, reason, reportId = "") { // days: a numb
 
 const reasonField = `<label for="mod-reason">Reason</label><textarea id="mod-reason" name="reason" rows="3" maxlength="500" required placeholder="Which guideline, and why"></textarea>`;
 function openRemoval(kind, id, { postId = "", reportId = "" } = {}) {
+  if (kind === "message" || kind === "community") return hall.openTakedown(kind, id, postId, reportId);
   const noun = kind === "post" ? "post" : "reply";
   openSheet({
     title: `Remove this ${noun}`, intro: "It disappears from RUNE, and a copy is kept so it can be put back.", fields: reasonField, submit: `Remove ${noun}`,
@@ -3320,15 +3518,15 @@ async function renderModeration(tab = "reports") {
     await loadProfiles(rows.flatMap((x) => [x.reporterId, x.targetUid]));
     modReports = new Map(rows.map((x) => [x.id, x]));
     items = rows.map((x) => card(
-      `<strong>${REASONS[x.reason]}</strong> ${{ user: "Account:", post: "Post by", comment: "Reply by" }[x.targetType]} ${who(x.targetUid)}${x.postId ? ` <a class="text-button" href="#/p/${encodeURIComponent(x.postId)}">Open post</a>` : ""}`,
+      `<strong>${REASONS[x.reason]}</strong> ${{ user: "Account:", post: "Post by", comment: "Reply by", message: "Community message by", community: "Community run by" }[x.targetType]} ${who(x.targetUid)}${x.postId && ["post", "comment"].includes(x.targetType) ? ` <a class="text-button" href="#/p/${encodeURIComponent(x.postId)}">Open post</a>` : ""}`,
       x.excerpt, `Reported by ${who(x.reporterId)} ${when(x.createdAt)}${x.details ? `: ${escapeHTML(x.details)}` : ""}`,
       tab === "closed" ? `<span class="muted">${x.status === "actioned" ? "Acted on" : "No action"}</span>${button("reopen", x.id, "Reopen")}`
-        : `${x.targetType === "user" ? "" : button("remove", x.id, x.targetType === "post" ? "Remove post" : "Remove reply")}${button("suspend", x.id, "Suspend account")}${button("dismiss", x.id, "No action")}`));
+        : `${x.targetType === "user" ? "" : button("remove", x.id, { post: "Remove post", comment: "Remove reply", message: "Remove message", community: "Take it down" }[x.targetType])}${button("suspend", x.id, "Suspend account")}${button("dismiss", x.id, "No action")}`));
     none = tab === "reports" ? ["Nothing waiting", "New reports land here."] : ["Nothing closed yet", "Reports that have been dealt with are kept here."];
   } else if (tab === "removed") {
     const [posts, replies] = await Promise.all([load("removedPosts", where("status", "==", "removed")), load("removedComments", where("status", "==", "removed"))]);
     const rows = [
-      ...posts.map((x) => ({ ...x, what: "restorePost", noun: "Post", text: x.post.body || (x.post.kind === "clip" ? "(A clip)" : "(Photos)") })),
+      ...posts.map((x) => ({ ...x, what: "restorePost", noun: "Post", text: x.post.body || `(${wordless(x.post)})` })),
       ...replies.map((x) => ({ ...x, what: "restoreComment", noun: "Reply", text: x.comment.body }))
     ].sort((a, b) => toDate(b.at) - toDate(a.at));
     await loadProfiles(rows.map((x) => x.authorId));
@@ -3351,3 +3549,10 @@ async function renderModeration(tab = "reports") {
 }
 
 boot();
+
+// For communities.js. These are live: me, fb and the rest always have their current value there.
+export {
+  $, $$, DYES, GONE, Notice, SOUNDS, avatar, blocked, chatBox, checkMayAct, clock, currentRoute, dayHTML, deleteMedia, dropChatFiles, empty, escapeHTML,
+  fail, fb, go, icon, isHidden, isModerator, loadProfiles, loading, logAction, me, mediaHTML, muted, namesIn, openReport, openSheet, openSuspension, pageHead, pageUnsubs,
+  patchList, plural, profileByUsername, profiles, reasonField, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
+};

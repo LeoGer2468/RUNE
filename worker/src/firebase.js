@@ -69,7 +69,9 @@ export async function requireUser(request, env) {
 
 // Runs one query. Throws if Firestore can't give a complete answer, so callers
 // never mistake "don't know" for "unused".
-async function runQuery(env, token, collectionId, fields, field, op, value) {
+// filters: [field, op, value], all of which must hold. everywhere: look in every
+// collection of that name, however deep.
+async function runQuery(env, token, collectionId, fields, filters, everywhere = false) {
   const host = isEmulator(env) ? "http://127.0.0.1:8080" : "https://firestore.googleapis.com";
   try {
     const res = await fetch(`${host}/v1/projects/${env.PROJECT_ID}/databases/(default)/documents:runQuery`, {
@@ -79,8 +81,8 @@ async function runQuery(env, token, collectionId, fields, field, op, value) {
       body: JSON.stringify({
         structuredQuery: {
           select: { fields: fields.map((fieldPath) => ({ fieldPath })) },
-          from: [{ collectionId }],
-          where: { fieldFilter: { field: { fieldPath: field }, op, value } }
+          from: [{ collectionId, allDescendants: everywhere }],
+          where: { compositeFilter: { op: "AND", filters: filters.map(([fieldPath, op, value]) => ({ fieldFilter: { field: { fieldPath }, op, value } })) } }
         }
       })
     });
@@ -89,22 +91,27 @@ async function runQuery(env, token, collectionId, fields, field, op, value) {
     if (!Array.isArray(rows) || !rows.length || rows.some((r) => r.error || (!r.document && !r.readTime))) throw new Error("Unexpected Firestore answer");
     return rows.map((r) => r.document?.fields).filter(Boolean);
   } catch (e) {
-    console.error("Couldn't check posts", e.message);
-    throw httpError(503, "Couldn't check which posts use this media. Nothing was deleted.", { retry: true });
+    console.error("Couldn't check what uses these files", e.message);
+    throw httpError(503, "Couldn't check what uses this file. Nothing was deleted.", { retry: true });
   }
 }
 
-// Of this person's asset ids, which are in use? That means in a post, or in a
-// post a moderator removed, which may still be put back.
+// Of this person's asset ids, which are in use? That means in a post, in a post
+// a moderator removed (which may still be put back), or in a message they sent.
 export async function idsInUse(env, { uid, token }, ids) {
   const used = new Set();
   const add = (doc) => (doc.mediaIds?.arrayValue?.values || []).forEach((v) => used.add(v.stringValue));
   if (!ids.length) return used;
-  const removed = await runQuery(env, token, "removedPosts", ["mediaIds", "status"], "authorId", "EQUAL", { stringValue: uid });
+  const removed = await runQuery(env, token, "removedPosts", ["mediaIds", "status"], [["authorId", "EQUAL", { stringValue: uid }]]);
   removed.filter((d) => d.status?.stringValue !== "restored").forEach(add);
   for (let i = 0; i < ids.length; i += 30) { // array-contains-any takes up to 30 values
     const values = ids.slice(i, i + 30).map((stringValue) => ({ stringValue }));
-    (await runQuery(env, token, "posts", ["mediaIds"], "mediaIds", "ARRAY_CONTAINS_ANY", { arrayValue: { values } })).forEach(add);
+    const any = ["mediaIds", "ARRAY_CONTAINS_ANY", { arrayValue: { values } }];
+    (await runQuery(env, token, "posts", ["mediaIds"], [any])).forEach(add);
+    // authorId in communities, senderId in direct messages. The rules let people search their own.
+    for (const field of ["authorId", "senderId"]) {
+      (await runQuery(env, token, "messages", ["mediaIds"], [[field, "EQUAL", { stringValue: uid }], any], true)).forEach(add);
+    }
   }
   return used;
 }

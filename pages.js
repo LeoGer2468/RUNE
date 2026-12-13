@@ -24,7 +24,8 @@ export const PAGES = {
     intro: "The web used to be a place you went looking. RUNE is an attempt to go looking again.",
     sections: [
       ["what", "What it is", () => `<p>RUNE holds posts, photos and short clips, sorted into channels. A post can be six words or six pages. Long ones are set in a book face, because they deserve to be read properly.</p>
-        <p>There are eight channels, and everything is posted to one of them. Join the ones you care about, follow the people you like, and both gather in your Following feed.</p>`],
+        <p>There are eight channels, and everything is posted to one of them. Join the ones you care about, follow the people you like, and both gather in your Following feed.</p>
+        <p>Communities are separate: rooms for talking, run by whoever started them.</p>`],
       ["how", "How it behaves", () => `<p>A few decisions shape the rest:</p>${list(
         "<strong>Newest first.</strong> Feeds run in the order things were posted. Nothing is ranked and nobody can pay to be higher.",
         "<strong>Feeds end.</strong> You reach the bottom, and RUNE tells you so.",
@@ -46,21 +47,29 @@ export const PAGES = {
         "Text: up to 5,000 characters. Past 600, a post gets the reading layout. Make the first line short and it becomes the title.",
         "Photos: up to four, as JPEG, PNG or WebP. They are resized before they leave your device.",
         "Clips: one video up to 60 seconds and 50 MB, as MP4, MOV or WebM. New clips can take a moment to get ready.",
+        "Files: up to four, 10 MB each: documents, spreadsheets, zips and sound files among them. RUNE doesn't scan files for viruses, so only open ones from people you trust.",
         "Tags: put a # in front of a word. Up to five count, and each one leads to a page of posts that share it.",
         "Names: write someone's @username and they're told, unless one of you has blocked the other.",
         "Quotes: the quotation marks under a post put it inside one of yours.",
         "Drafts: closing the composer or reloading keeps your words, though not your photos. Publishing or logging out clears them."
       )}<h3>Can I edit a post?</h3><p>Yes. Open its menu and choose <strong>Edit post</strong>. You can change the words but not the photos or the channel, and it will say “edited” afterwards. Replies can't be edited.</p>
         <h3>Can I keep a post for later?</h3><p>Press the bookmark under it. It goes to <a href="#/saved">Saved</a>, which only you can see. To put one of your own posts at the top of your profile, choose <strong>Pin to profile</strong> from its menu.</p>`],
+      ["communities", "Communities", () => `<p><a href="#/communities">Communities</a> are places members run themselves. Each has rooms, and messages in them arrive as they're written. You can reply, react, and attach photos, videos and files.</p>${list(
+        "<strong>Open or private.</strong> Anyone on RUNE can find, read and join an open one. A private one needs an invite link, and only its members can read it.",
+        "<strong>Owner.</strong> Whoever starts it. They change its settings, choose moderators, and can hand it over or delete it.",
+        "<strong>Moderators.</strong> They add and change rooms, delete messages, and remove or ban people from that community. They have no powers elsewhere on RUNE.",
+        "<strong>Announcements.</strong> A room can be set so that only the owner and moderators write in it.",
+        "<strong>Your own messages</strong> can be edited, which marks them as edited, or deleted."
+      )}<p>If the people running a community are the problem, report it, or any message in it, to RUNE's moderators from its menu.</p>`],
       ["keys", "Keyboard shortcuts", () => `<p>Press <strong>?</strong> on any page to see them all. The useful ones: <strong>n</strong> writes a post, <strong>/</strong> searches, <strong>j</strong> and <strong>k</strong> move through a feed. You can turn them off in <a href="#/settings">Settings</a>.</p>`],
-      ["people", "When someone is a problem", () => `<p>Open the menu (three dots) on a post, a reply or a profile.</p>${list(
+      ["people", "When someone is a problem", () => `<p>Open the menu (three dots) on a post, a reply, a community message or a profile.</p>${list(
         "<strong>Mute</strong> hides what they post from you. They aren't told, and they can still reach you.",
-        "<strong>Block</strong> stops them replying to you, liking your posts, following you or messaging you. It also ends any follow between you. They aren't told, though they may work it out. They can still see what you post, because posts are open to every member.",
+        "<strong>Block</strong> stops them replying to you, liking your posts, following you or messaging you. It also ends any follow between you. They aren't told, though they may work it out. They can still see what you post, because posts are open to every member. In a community you're both in, their messages are hidden from you and yours aren't hidden from them.",
         "<strong>Report</strong> sends it to RUNE's moderators. The person isn't told who reported them."
       )}<p>You can undo blocks and mutes, and see what became of your reports, in <a href="#/settings">Settings</a>.</p>`],
       ["removed", "If something of yours was removed", () => `<p>A moderator can remove a post or reply that breaks the <a href="#/guidelines">Community Guidelines</a>, and can put it back if that was a mistake. A suspended account can still read RUNE and can see the reason in Settings. To ask for another look, see <a href="#/contact">Contact</a>.</p>`],
       ["leaving", "Deleting your account", () => `<p>It's at the bottom of <a href="#/settings">Settings</a>, and needs your password. The <a href="#/privacy/deletion">Privacy Policy</a> lists what goes and what stays.</p>`],
-      ["missing", "What RUNE can't do yet", () => list("Live broadcasts.", "Change your email address or username.", "Edit a reply.", "Delete or report a message.", "Search the words of every post. Search looks through the newest 100; tags reach all of them.")]
+      ["missing", "What RUNE can't do yet", () => list("Live broadcasts.", "Change your email address or username.", "Edit a reply.", "Delete or report a direct message.", "Voice or video calls in communities.", "Search the words of every post. Search looks through the newest 100; tags reach all of them.")]
     ]
   },
   contact: {
@@ -126,42 +135,45 @@ export const PAGES = {
       ["short", "The short version", () => `${list(
         "We keep what you give us and what you do on RUNE, so that RUNE works.",
         "There are no adverts and no analytics in RUNE, and we don't sell data.",
-        "Posts are visible to every signed-in member. Photo and clip files can be opened by anyone who has their address.",
-        "Messages can be read by the two people in them. They aren't end-to-end encrypted."
+        "Posts and open communities are visible to every signed-in member. Photos, clips and files can be opened by anyone who has their address.",
+        "Direct messages can be read by the two people in them, and private communities by their members. Neither is end-to-end encrypted."
       )}${review("State the legal basis for each use, and the notice and consent wording, under the Digital Personal Data Protection Act, 2023 and its 2025 Rules, which come into force in stages. If RUNE is offered in other countries, check their laws as well.")}`],
       ["account", "Your account", () => `<p>Signing up stores your email address and a protected form of your password with Firebase Authentication, a Google service. We can't see your password. Google also records technical details such as when you signed in.</p><p>Your display name, username, bio, website, picture and joining date form your profile, which every signed-in member can see. Your email address isn't part of it. Anyone, signed in or not, can check whether a username is taken.</p>`],
       ["activity", "What you post and do", () => `<p>These are stored in Cloud Firestore, Google's database:</p>${list(
         "posts and replies, with the name you used at the time, the channel, the date, any tags, and when a post was last edited. Earlier wording isn't kept;",
         "descriptions you write for photos, which any member's screen reader can read out;",
         "likes, follows and the channels you've joined, which other members can see;",
+        "communities you've joined, your part in them, when you last read each room, and any you've been banned from. Every signed-in member can see who is in an open community, and only its members can see who is in a private one;",
         "posts you've saved, which only you can read;",
         "notifications, which only you can read. Naming someone or quoting them sends them one;",
         "people you've blocked or muted, which only you can read;",
         "a running count of your recent posts, replies, messages, follows and reports, with a fingerprint of your last few texts. It's used to slow down spam."
       )}`],
-      ["messages", "Messages", () => `<p>Direct messages are stored in Cloud Firestore. The security rules let only the two people in a conversation read it; moderators can't. The people who administer RUNE's database can technically reach everything stored in it, messages included. You can't delete a sent message yet.</p>`],
-      ["media", "Photos and clips", () => `<p>Files go through our upload service, which runs on Cloudflare Workers. It checks that you're signed in and that the file is allowed, then passes it to Cloudinary, which stores it, makes smaller or converted versions, and delivers it.</p>${list(
+      ["messages", "Messages", () => `<p>What you write in a community is stored in Cloud Firestore with your reactions and the time of any edit. In an open community every signed-in member can read it, joined or not. In a private one only its members can, including anyone who joins later. RUNE's moderators can't look inside a private community, but if someone reports a message from it, the report holds its words.</p><p>Direct messages are stored in Cloud Firestore. The security rules let only the two people in a conversation read it; moderators can't. The people who administer RUNE's database can technically reach everything stored in it, messages included. You can't delete a sent message yet.</p>`],
+      ["media", "Photos, clips and files", () => `<p>Files go through our upload service, which runs on Cloudflare Workers. It checks that you're signed in and that the file is allowed, then passes it to Cloudinary, which stores it, makes smaller or converted versions, and delivers it.</p>${list(
         "<strong>Photos</strong> are redrawn on your device before they're sent, which removes hidden details such as location.",
         "<strong>Videos</strong> are sent as they are. If your camera recorded a location in the file, it's still there. Remove it first if that matters.",
-        "Files have long random addresses. Anyone who has the address can open the file, even without an account."
+        "<strong>Other files</strong> are sent as they are, with their names. Documents often record who wrote them. We don't scan files for viruses.",
+        "Everything gets a long random address. Anyone who has the address can open it, even without an account, and even if it was sent in a private message or community."
       )}`],
-      ["reports", "Reports and moderation", () => `<p>A report holds who sent it, who and what it's about, the text concerned, the reason and anything you add. You and RUNE's moderators can read it. The person you report can't.</p><p>When a moderator removes something, a full copy is kept so that it can be put back. Its author and the moderators can read the copy. Every moderator action is logged with a reason. If an account is suspended, the reason and end date are kept, and its owner can read them.</p>`],
+      ["reports", "Reports and moderation", () => `<p>A report holds who sent it, who and what it's about, the text concerned, the reason and anything you add. You and RUNE's moderators can read it. The person you report can't.</p><p>When a moderator removes a post or reply, a full copy is kept so that it can be put back. Its author and the moderators can read the copy. Every moderator action is logged with a reason. If an account is suspended, the reason and end date are kept, and its owner can read them.</p>`],
       ["device", "On your device", () => `<p>RUNE stores a few things in your browser: your theme, whether shortcuts are off, the post you're part way through writing, the time of the last upload clean-up, and Firebase's sign-in details. The <a href="#/cookies">Cookie Policy</a> lists them.</p>`],
       ["others", "Companies that handle data for us", () => `<table><thead><tr><th>Company</th><th>What for</th></tr></thead><tbody>
         <tr><td>Google (Firebase)</td><td>Sign-in, the database, hosting this website, and sending account emails</td></tr>
         <tr><td>Google (Fonts)</td><td>Delivering the typefaces; your browser asks Google for them directly</td></tr>
         <tr><td>Cloudflare</td><td>Running the upload service</td></tr>
-        <tr><td>Cloudinary</td><td>Storing, converting and delivering photos and clips</td></tr></tbody></table>
+        <tr><td>Cloudinary</td><td>Storing, converting and delivering photos, clips and files</td></tr></tbody></table>
         <p>Each receives your IP address when your browser contacts it, and has its own privacy terms. They may process data outside your country.</p>${review("Confirm data-processing agreements, storage locations and the rules for sending data abroad.")}`],
       ["keeping", "How long things are kept", () => `${list(
         "Your account, posts, replies and messages stay until they're deleted. Nothing expires by itself.",
-        "Deleting a post deletes it and its photos or clip. Copies on Cloudinary's delivery network can take a little longer to go. Replies other people wrote under it are no longer shown, but stay in the database.",
-        "An uploaded file that never made it into a post is deleted after a day, the next time you sign in.",
+        "Deleting a post or a community message deletes it and what you attached. Copies on Cloudinary's delivery network can take a little longer to go. Replies other people wrote under it are no longer shown, but stay in the database.",
+        "An uploaded file that isn't in anything is deleted after a day, the next time you sign in.",
+        "When an owner deletes a community, its messages go with it. If RUNE's moderators take one down, nobody can open it, but its messages stay in the database until someone who administers it clears them.",
         "Reports, removed posts and the moderation log have no set end date yet."
       )}${review("Set retention periods, including for reports, moderation records and inactive accounts.")}`],
       ["rights", "Your choices and rights", () => `<p>You can edit your profile and posts, delete your own posts, replies, likes and follows, and delete your account, at any time. Depending on where you live, you may also have the right to see your data, correct it, have it erased, withdraw consent, or complain to a regulator.</p><p>To ask for any of this, ${reach()}.</p>`],
-      ["deletion", "Deleting your account", () => `<p>You can do it yourself at the bottom of <a href="#/settings">Settings</a>. It happens straight away and can't be undone.</p><p>It deletes your sign-in, profile, posts and their files, replies, likes, follows, saved posts, channels, blocks, mutes and the notifications sent to you. Your username becomes free.</p><p>These stay:</p>${list(
-        "messages you've sent, which the other person can still read, without your name on them;",
+      ["deletion", "Deleting your account", () => `<p>You can do it yourself at the bottom of <a href="#/settings">Settings</a>. It happens straight away and can't be undone.</p><p>It deletes your sign-in, profile, posts and their files, replies, likes, follows, saved posts, channels, community memberships and what you wrote in them, blocks, mutes and the notifications sent to you. Your username becomes free.</p><p>These stay:</p>${list(
+        "direct messages you've sent, which the other person can still read, without your name on them;",
         "your username where other people have written it, and notices already sent about a mention or a quote;",
         "reports, posts a moderator removed, suspensions and the moderation log."
       )}${review("Decide whether messages and moderation records may be kept after someone asks for erasure, and for how long.")}`],
@@ -177,12 +189,13 @@ export const PAGES = {
       ["spirit", "The idea", () => `<p>Disagreement is welcome, and so are bad puns and unfashionable opinions. What isn't welcome is making RUNE worse for somebody on purpose. When a case isn't covered here, that's the test we'll use.</p>`],
       ["harassment", "Harassment", () => `<p>Don't threaten people, pile on, stalk them from post to post, or publish their private details. If someone blocks you, that's the end of it: don't come back on another account.</p>`],
       ["hate", "Hate and discrimination", () => `<p>Don't attack people, or call for harm to them, over caste, race, ethnicity, religion, nationality, sex, gender, sexuality, disability or illness. That covers slurs, symbols and “just joking”.</p>`],
+      ["communities", "Running a community", () => `<p>Your community can have its own rules on top of these, never instead of them. If you run one, deal with what breaks these rules or report it. A community built around breaking them will be taken down.</p>`],
       ["spam", "Spam", () => `<p>Don't post the same thing over and over, advertise in replies, or post by script. Sharing your own work is fine. Doing nothing else isn't.</p>`],
       ["impersonation", "Impersonation", () => `<p>Don't pass yourself off as another person, or as someone who works for RUNE or SHaRDS. Parody is fine if nobody could mistake it. If a picture, voice or video of a real person was made or altered with AI, say so.</p>`],
       ["scams", "Scams", () => `<p>No phishing, fake giveaways, invented investments or requests for passwords. RUNE will never ask for your password in a message.</p>`],
       ["illegal", "Illegal content", () => `<p>Don't post anything illegal, or sell anything that is. Sexual content involving minors is never allowed in any form, and will be reported to the authorities. Neither are intimate images shared without consent, or incitement to violence.</p>${review("Confirm the reporting process and current time limits for removing unlawful content.")}`],
       ["copyright", "Other people's work", () => `<p>Post what you made, or what you have permission to share, and credit it. The <a href="#/copyright">Copyright Policy</a> covers complaints.</p>`],
-      ["links", "Malicious links", () => `<p>Don't link to malware, fake login pages, or anything dressed up as something else.</p>`],
+      ["links", "Malicious links", () => `<p>Don't link to malware or fake login pages, or upload files that aren't what they say they are.</p>`],
       ["fake", "Faked interest", () => `<p>Don't buy, sell or trade likes and follows, or use several accounts to make something look popular.</p>`],
       ["manipulation", "Gaming the platform", () => `<p>Don't try to get round limits, blocks or suspensions, or organise false reports to silence someone.</p>`],
       ["enforcement", "What happens next", () => `<p>Reports are read by people. Depending on how serious it is, a moderator may do nothing, remove the post or reply, or suspend the account for a time or until further notice. Each decision is logged with a reason and can be reversed. Suspicion that an account is automated isn't enough on its own.</p>`]

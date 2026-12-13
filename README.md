@@ -10,7 +10,7 @@ firebase deploy --only firestore,hosting
 
 Always publish the rules and the site together. Posting, replying, messaging, following and reporting each write a rate-limit record that the rules insist on, so an old site with new rules (or the reverse) can't post.
 
-Only the site files (`index.html`, `app.js`, `pages.js`, `styles.css`, `config.js`, `icon.svg`, `manifest.webmanifest`) are published; `firebase.json` lists what's excluded.
+Only the site files (`index.html`, `app.js`, `communities.js`, `pages.js`, `styles.css`, `config.js`, `icon.svg`, `manifest.webmanifest`) are published; `firebase.json` lists what's excluded.
 
 ## Setup
 
@@ -53,7 +53,9 @@ To make someone a moderator, add a document to the `moderators` collection in th
 - **Suspending** stops someone posting, replying, messaging, liking, following and editing their profile, for a set time or until it's lifted. They can read, and see the reason.
 - **The log** (`modActions`) gets an entry, with a reason, in the same write as every action. Nobody can edit or delete entries through RUNE.
 
-There are no automatic bans. Direct messages can't be reported yet, and moderators can't read them.
+Community messages and whole communities can be reported too. Taking one of those down can't be undone, since no copy of people's messages is kept. A community that's taken down can no longer be opened, but its rooms and messages stay in the database until you delete them in the console (`firebase firestore:delete communities/<id> --recursive`).
+
+There are no automatic bans. Direct messages can't be reported yet, and moderators can't read them. Nor can they read private communities.
 
 ### Limits on posting
 
@@ -64,31 +66,49 @@ There are no automatic bans. Direct messages can't be reported yet, and moderato
 | Messages | | 300 | 300 |
 | Follows | | 60 | 20 |
 | Reports | 3 s | 20 | 20 |
+| New communities | 5 s | 5 | 2 |
+
+Messages covers direct messages and communities together.
 
 The same post text, or a reply of 20 characters or more, is refused if it matches one of that person's last five. The numbers are in `limitsFor()` in `firestore.rules` (which enforces them) and `LIMITS` in `app.js` (which explains them); keep the two the same.
 
-## Photos and clips (Cloudinary)
+## Communities
 
-Photos and videos are stored in [Cloudinary](https://cloudinary.com), behind a small Cloudflare Worker in [`worker/`](worker/). The browser sends each file to the Worker, which checks the person's Firebase sign-in (with a confirmed email) and the file's type and size (8 MB photos; 50 MB, 60-second clips; 300 MB per person), signs the upload and passes it to Cloudinary. Viewers load files straight from Cloudinary's CDN. The API secret only exists in the Worker.
+Anyone with a confirmed email can start one. `communities.js` has the pages; `firestore.rules` has who can do what.
+
+- `communities/<id>` holds the name, the owner (`ownerId`) and the time of the latest message in each room, which is how unread marks work without reading any messages. Rooms and messages sit under it.
+- `communityMembers/<community>_<user>` is a membership. `mod: true` makes someone a moderator there. The member count only moves in the same write as a membership.
+- `communityInvites/<code>` lets people join a private community. Making a new link deletes the old one.
+- `communityBans/<community>_<user>` stops someone rejoining.
+- `goneCommunities/<id>` marks a deleted one, so nobody can reuse its id to read what it held.
+
+Owners have to hand a community over, or delete it, before they can leave or close their account. Someone banned from an *open* community can still read it, as any member of RUNE can.
+
+## Photos, clips and files (Cloudinary)
+
+Photos, videos and other files are stored in [Cloudinary](https://cloudinary.com), behind a small Cloudflare Worker in [`worker/`](worker/). The browser sends each file to the Worker, which checks the person's Firebase sign-in (with a confirmed email) and the file's type and size (8 MB photos; 50 MB, 60-second clips; 10 MB for anything else; 300 MB per person), signs the upload and passes it to Cloudinary. Viewers load files straight from Cloudinary's CDN. The API secret only exists in the Worker.
 
 JPEG, PNG and WebP photos keep their format. MP4 and WebM clips play as uploaded; MOV clips, and MP4s in a format many browsers can't play (HEVC), are shown as a converted MP4. A new clip can take a moment to convert, and the player waits for it.
 
-Until `mediaUrl` is set in `config.js`, photo and video posts are switched off and the Clips page says so.
+Other files can be attached to posts, direct messages and community messages: PDF, text, Office, OpenDocument, EPUB, ZIP and sound files. Nothing a browser would run as a page is accepted (no HTML or SVG). The list is in three places that have to match: `FILES` in `app.js`, `FILES` in `worker/src/index.js` and `fileOk()` in `firestore.rules`. Files aren't scanned for viruses.
+
+Until `mediaUrl` is set in `config.js`, all uploads are switched off and the Clips page says so.
 
 ### Set it up
 
 1. Create a free account at https://cloudinary.com (no card needed). Don't add a payment method, and don't create any *unsigned* upload presets: those let people upload without going through the Worker.
-2. Put your cloud name (it's public) in **two** places: `CLOUDINARY_CLOUD_NAME` in `worker/wrangler.toml`, and `cloudName()` in `firestore.rules`.
-3. Put your Firebase user id in `ADMIN_UIDS` in `worker/wrangler.toml` to see credit usage and warnings. It's in the Firebase console under Authentication > Users.
-4. From the `worker` folder, store the keys as encrypted Worker secrets. Each command asks for the value, so it never lands in a file:
+2. In Cloudinary's console, open **Settings > Security** and turn on **Allow delivery of PDF and ZIP files**. Free accounts block both until you do. Do it before anyone uploads one, because a blocked address can stay blocked in caches for a while.
+3. Put your cloud name (it's public) in **two** places: `CLOUDINARY_CLOUD_NAME` in `worker/wrangler.toml`, and `cloudName()` in `firestore.rules`.
+4. Put your Firebase user id in `ADMIN_UIDS` in `worker/wrangler.toml` to see credit usage and warnings. It's in the Firebase console under Authentication > Users.
+5. From the `worker` folder, store the keys as encrypted Worker secrets. Each command asks for the value, so it never lands in a file:
    ```
    npm install
    npx wrangler login
    npx wrangler secret put CLOUDINARY_API_KEY
    npx wrangler secret put CLOUDINARY_API_SECRET
    ```
-5. Deploy the Worker with `npx wrangler deploy`, and the rules with `firebase deploy --only firestore:rules`.
-6. Set `mediaUrl` in `config.js` to the URL the Worker deploy prints, then publish the site.
+6. Deploy the Worker with `npx wrangler deploy`, and the rules with `firebase deploy --only firestore:rules`.
+7. Set `mediaUrl` in `config.js` to the URL the Worker deploy prints, then publish the site.
 
 Never put the API key or secret in `config.js`, `wrangler.toml` or a commit. For local work they go in `worker/.dev.vars`, which Git ignores.
 
@@ -97,14 +117,14 @@ Never put the API key or secret in `config.js`, `wrangler.toml` or a commit. For
 The free plan has 25 credits for a rolling 30 days, shared by storage (1 GB = 1 credit), views (1 GB = 1 credit) and conversions. The Worker reads the total at most every 10 minutes:
 
 - At **75%**, admins see a warning across the top of RUNE. Settings > Media storage always shows them the breakdown.
-- At **90%**, new photo and video uploads pause for everyone. Text posts, viewing and deleting carry on.
+- At **90%**, new uploads pause for everyone. Writing, viewing and deleting carry on.
 - If the total can't be read, uploads stop until it can.
 
 Change the percentages in `worker/wrangler.toml`. Nothing in RUNE can change your plan or buy credits. Pausing uploads doesn't stop *views* from using credits, so going over is still possible if clips get very popular.
 
 ### Abandoned uploads
 
-Once a day, after someone signs in, the Worker looks through that person's own files and deletes any that are over a day old and not in a post. Files in a post that a moderator removed are kept, in case it's put back. It asks Firestore which files are in use (each post lists them in `mediaIds`), and deletes nothing if it can't get a clear answer. People who never sign in again aren't cleaned up.
+Once a day, after someone signs in, the Worker looks through that person's own files and deletes any that are over a day old and not in a post or message. Files in a post that a moderator removed are kept, in case it's put back. It asks Firestore which files are in use (each post and message lists them in `mediaIds`), and deletes nothing if it can't get a clear answer. People who never sign in again aren't cleaned up.
 
 ## Testing locally without touching real data
 
@@ -121,7 +141,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - Sign up (display name, unique username, email, password), email confirmation, password reset, login, logout, and sessions that stay signed in
 - Reporting posts, replies and people; blocking and muting; and a moderation page with a log
 - About, help, contact, SHaRDS and legal pages, readable without an account, linked from the footer
-- Sidebar navigation: Home, Explore, Channels, Clips (once media is set up), Notifications, Messages and Saved, plus your joined channels, Profile and Settings. On phones it's a bottom bar with a slide-in menu
+- Sidebar navigation: Home, Explore, Channels, Communities, Clips (once media is set up), Notifications, Messages and Saved, plus your joined channels and communities, Profile and Settings. On phones it's a bottom bar with a slide-in menu
 - Light and dark themes: follows the device by default, or pick one in Settings (remembered per device)
 - Linkable pages with working Back button (`#/u/<username>`, `#/c/<channel>`, `#/explore`, …)
 - Home feed with **For You** (all recent posts) and **Following** (people you follow + channels you've joined)
@@ -131,10 +151,12 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - **Saved** posts, which only you can see (`#/saved`)
 - A button on Home when there are new posts, and one for older posts at the end of a feed
 - Photo descriptions for people who can't see them
+- **Communities** with rooms, live messages, replies, reactions, unread marks, moderators, bans and invite links (`#/communities`)
+- **Files** on posts and in messages, with a player for sound files (once media is set up)
 - Keyboard shortcuts (press `?`), which can be turned off in Settings
 - Profiles for everyone: picture, display name, bio, website, join date, follower/following lists, posts, replies, channels, and a colour of your choosing
 - Following and unfollowing people, and removing someone who follows you
-- Deleting your account, from Settings. It runs in the browser under the same rules as any other delete, and can be repeated if it stops part way. Messages stay with the other person
+- Deleting your account, from Settings. It runs in the browser under the same rules as any other delete, and can be repeated if it stops part way. Direct messages stay with the other person
 - Installing RUNE to a home screen (`manifest.webmanifest`). There's no offline mode
 - Profile editing in Settings; pictures are cropped and shrunk in the browser and stored with the profile (no Firebase Storage needed)
 - Joining and leaving channels, channel pages with their own composer, real member counts, and channel search
@@ -147,7 +169,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 
 ## Not built yet
 
-Live has a page (`#/live`) that says so plainly, and isn't in the sidebar. Reporting or deleting messages, editing replies, group DMs, creating new channels, and full search across all posts come in later phases.
+Live has a page (`#/live`) that says so plainly, and isn't in the sidebar. Reporting or deleting direct messages, editing replies, group DMs, voice and video calls, creating new channels, and full search across all posts come in later phases.
 
 The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match.
 
@@ -172,7 +194,8 @@ RUNE sounds like a person with taste: dry, calm and brief. Plain verbs, sentence
 - Say what happened and what to do next. "That video is over 50 MB. Trim it, or export it smaller."
 - Empty pages can have some character ("Nothing has surfaced here yet"). Buttons and errors stay literal ("Delete post", "Log in").
 - Use the same word for the same thing: post, reply, channel, clip, follow, join.
-- Avoid "discover", "community", "unleash", "journey", "amazing" and "oops".
+- "Community" means one of the places under Communities, and nothing vaguer.
+- Avoid "discover", "unleash", "journey", "amazing" and "oops".
 
 ## Security
 
@@ -189,6 +212,8 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - Notifications can only be read by the person they're for, and can only be created in the same write as the real like, reply or follow they describe. The exceptions are mentions and quotes, sent just after the post: the rules check that the post or reply really names or quotes that person.
 - Authors can edit only the words and tags of a post, and an edit always sets `editedAt`.
 - Saved posts (`bookmarks`) can only be read by whoever saved them.
-- A post can only point at photos and videos its own author uploaded.
-- People can only delete their own media, and only once no post uses it. The media Worker checks the sign-in, the owner and the posts each time.
+- A post or message can only point at files its own author uploaded.
+- People can only delete their own files, and only once nothing they've posted uses them. The media Worker checks the sign-in, the owner, the posts and the messages each time.
+- Private communities, their rooms, messages and member lists can only be read by their members, and joining takes a working invite. Nobody can add anyone but themselves, and a ban holds even with an invite.
+- File addresses are long and random but not secret: anyone who has one can open the file, wherever it was posted.
 - Conversations and their messages can only be read by the two people in them. A new conversation needs the other person to follow you, and no one can send a message as someone else.

@@ -13,9 +13,9 @@ window.RUNE_CONFIG = {
   // true = use the local Firebase Emulator Suite instead of the real project
   // (only takes effect on localhost). See README.
   useEmulators: false,
-  // Photos and clips: the URL of the media Worker in worker/, which stores them
+  // Photos, clips and files: the URL of the media Worker in worker/, which stores them
   // in Cloudinary, e.g. "https://rune-media.<your-subdomain>.workers.dev".
-  // Leave "" to turn photo and video posts off. Never put Cloudinary keys here:
+  // Leave "" to turn uploads off. Never put Cloudinary keys here:
   // everyone can read this file.
   mediaUrl: "",
   // Shown on the Contact page and in the legal pages. Leave "" until there is an

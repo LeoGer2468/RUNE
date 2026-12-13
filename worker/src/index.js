@@ -1,7 +1,8 @@
-// RUNE media Worker: the only way photos and videos get into or out of Cloudinary.
+// RUNE media Worker: the only way photos, videos and files get into or out of Cloudinary.
 //
 //   PUT    /upload               store a photo or video for the signed-in person
-//   DELETE /media/<kind>/<id>    delete one of your own files, if no post uses it
+//   PUT    /upload?file=<ending> store any other kind of file listed in FILES
+//   DELETE /media/<kind>/<id>    delete one of your own files, if nothing uses it
 //   POST   /cleanup              delete your own abandoned uploads
 //   GET    /status               are uploads open? (plus credit usage, for admins)
 //
@@ -27,9 +28,21 @@ const TYPES = {
   "video/quicktime": { kind: "video", formats: "mov,mp4", max: 50 * MB, magic: isFtyp },
   "video/webm": { kind: "video", formats: "webm", max: 50 * MB, magic: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
 };
+// Other files, by ending. They're stored and served exactly as they came, so
+// there's nothing here a browser would run. Endings must match FILES in app.js
+// and fileOk() in firestore.rules; the limit is Cloudinary's on the free plan.
+const isZip = (b) => b[0] === 0x50 && b[1] === 0x4b && (b[2] === 3 || b[2] === 5); // also Office and EPUB files
+const isText = (b) => !b.includes(0);
+const isMp3 = (b) => ascii(b, 0, "ID3") || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0);
+const FILES = {
+  pdf: (b) => ascii(b, 0, "%PDF"), zip: isZip, docx: isZip, xlsx: isZip, pptx: isZip, odt: isZip, ods: isZip, odp: isZip, epub: isZip,
+  txt: isText, md: isText, csv: isText, json: isText,
+  mp3: isMp3, wav: (b) => ascii(b, 0, "RIFF") && ascii(b, 8, "WAVE"), ogg: (b) => ascii(b, 0, "OggS"), m4a: isFtyp, flac: (b) => ascii(b, 0, "fLaC")
+};
+const FILE_MAX = 10 * MB;
 const MAX_SECONDS = 60.5; // must match CLIP_MAX_SECONDS in app.js
 const MAX_EDGE = 10000;   // must match mediaItem() in firestore.rules
-const ID_RE = /^rune\/([A-Za-z0-9]{1,128})\/[a-f0-9]{32}$/;
+const ID_RE = /^rune\/([A-Za-z0-9]{1,128})\/[a-f0-9]{32}(?:\.[a-z0-9]{2,4})?$/; // only other files have an ending
 const ABANDONED_MS = 24 * 60 * 60 * 1000; // an upload is published seconds later, so a day is generous
 const CLEANUP_CHECK = 300;  // files looked at per cleanup
 const CLEANUP_DELETE = 20;  // files deleted per cleanup (the free plan allows 50 outgoing requests)
@@ -69,23 +82,24 @@ async function route(request, env, ctx) {
 async function store(request, env, ctx, { uid, verified }) {
   if (!verified) throw httpError(403, "Confirm your email address before uploading.");
   const type = (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-  const spec = TYPES[type];
-  if (!spec) throw httpError(415, "Only JPEG, PNG and WebP photos and MP4, MOV and WebM videos can be uploaded.");
+  const ending = new URL(request.url).searchParams.get("file");
+  const spec = ending === null ? TYPES[type] : Object.hasOwn(FILES, ending) && { kind: "raw", max: FILE_MAX, magic: FILES[ending] };
+  if (!spec) throw httpError(415, "RUNE can't take that kind of file.");
   const size = Number(request.headers.get("content-length"));
   if (!size || !request.body) throw httpError(411, "The upload is missing its size.");
   if (size > spec.max) throw httpError(413, `That file is too large (limit ${spec.max / MB} MB).`);
 
   // Look at the first bytes before anything leaves for Cloudinary.
   const first = await readStart(request.body, 16);
-  if (!spec.magic(first)) throw httpError(415, "That file doesn't look like a valid photo or video.");
+  if (!spec.magic(first)) throw httpError(415, ending ? `That doesn't look like a real .${ending} file.` : "That file doesn't look like a valid photo or video.");
 
-  if ((await usageStatus(env)).level === "paused") throw httpError(503, "Photo and video uploads are paused for now. You can still post text.");
+  if ((await usageStatus(env)).level === "paused") throw httpError(503, "Uploads are paused for now. You can still use words.");
 
   const release = await reserveSpace(env, uid, size);
-  const id = `rune/${uid}/${crypto.randomUUID().replaceAll("-", "")}`;
+  const id = `rune/${uid}/${crypto.randomUUID().replaceAll("-", "")}${ending ? `.${ending}` : ""}`;
   let saved = false;
   try {
-    const params = { allowed_formats: spec.formats, overwrite: "false", public_id: id };
+    const params = { ...(spec.formats && { allowed_formats: spec.formats }), overwrite: "false", public_id: id };
     if (spec.kind === "video") {
       params.eager = `${POSTER}/jpg${type === "video/quicktime" ? `|${MP4}/mp4` : ""}`;
       params.eager_async = "true"; // required for clips over 40 MB on the free plan
@@ -95,6 +109,11 @@ async function store(request, env, ctx, { uid, verified }) {
     // Trust what Cloudinary measured, not what the browser said.
     if (file.public_id !== id) throw new Error("Cloudinary stored the file under another name");
     if (file.bytes > spec.max) throw httpError(413, `That file is too large (limit ${spec.max / MB} MB).`);
+    if (spec.kind === "raw") {
+      await checkSpaceAfter(env, uid);
+      saved = true;
+      return json({ id, url: `https://res.cloudinary.com/${env.CLOUDINARY_CLOUD_NAME}/raw/upload/v${file.version}/${id}`, type: "file", bytes: file.bytes }, 201);
+    }
     if (!(file.width > 0 && file.height > 0 && file.width <= MAX_EDGE && file.height <= MAX_EDGE)) throw httpError(415, "That file's dimensions aren't supported.");
     if (spec.kind === "video" && !(file.duration > 0 && file.duration <= MAX_SECONDS)) throw httpError(413, `Clips can be up to ${Math.floor(MAX_SECONDS)} seconds long.`);
     await checkSpaceAfter(env, uid);
@@ -136,7 +155,7 @@ async function readStart(stream, n) {
 /* ─── Storage per person ──────────────────────────────────────────────── */
 
 const quota = (env) => (Number(env.USER_QUOTA_MB) || 300) * MB;
-const fullError = () => httpError(413, "You've used all your media storage. Delete some posts with photos or clips to free up space.");
+const fullError = () => httpError(413, "You've used all your media storage. Delete some posts or messages with files in them to free up space.");
 const stored = new Map();  // uid -> { bytes, at }: a recent total, to save Admin API calls
 const pending = new Map(); // uid -> bytes being uploaded right now
 
@@ -176,17 +195,17 @@ async function checkSpaceAfter(env, uid) {
 
 async function remove(env, user, pathname) {
   const { uid } = user;
-  const m = /^\/media\/(image|video)\/(.+)$/.exec(pathname);
+  const m = /^\/media\/(image|video|raw)\/(.+)$/.exec(pathname);
   const owner = m && ID_RE.exec(m[2])?.[1];
   if (!owner) return json({ error: "Not found" }, 404);
   if (owner !== uid) throw httpError(403, "You can only delete your own files.");
-  if ((await idsInUse(env, user, [m[2]])).size) throw httpError(409, "A post still uses this file. Delete the post first.");
+  if ((await idsInUse(env, user, [m[2]])).size) throw httpError(409, "Something you posted still uses this file. Delete that first.");
   await destroy(env, m[1], m[2]);
   stored.delete(uid);
   return new Response(null, { status: 204 });
 }
 
-// Deletes this person's uploads that are over a day old and in no post: ones
+// Deletes this person's uploads that are over a day old and not in use: ones
 // left behind by a closed tab, a lost connection, or a delete that failed.
 async function cleanup(env, user) {
   const { uid } = user;
