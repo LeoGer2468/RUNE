@@ -417,26 +417,46 @@ function setType(font, size, save = true) {
   if (save && me) savePrefs(applied);
   return applied;
 }
-// "rune-type-unsaved" holds the id of an account this device's choice didn't
-// reach yet, so a reload doesn't swap it for the older one there.
+// "rune-type-unsaved" holds a choice that hasn't reached the account yet, with
+// whose it is: { id, font, size }. It's written before saving and cleared once
+// the save lands, so a choice made offline, or refused, survives a reload.
+const UNSAVED_KEY = "rune-type-unsaved";
+function unsavedFor(id) {
+  try {
+    const u = JSON.parse(localStorage.getItem(UNSAVED_KEY) || "null");
+    return u && u.id === id ? u : null;
+  } catch { return null; }
+}
 function savePrefs(applied, quiet = false) {
-  const mark = (on) => { try { on ? localStorage.setItem("rune-type-unsaved", me.id) : localStorage.removeItem("rune-type-unsaved"); } catch { /* private window */ } };
-  return fb.setDoc(fb.doc(fb.db, "prefs", me.id), applied).then(() => mark(false), (e) => {
+  const id = me.id;
+  try { localStorage.setItem(UNSAVED_KEY, JSON.stringify({ id, font: applied.font, size: applied.size })); } catch { /* private window */ }
+  let settled = false;
+  // Offline, the write waits for the connection instead of failing.
+  const slow = quiet ? 0 : setTimeout(() => settled || toast("Saved on this device. It'll reach your account when you're back online."), 4000);
+  const finish = () => { settled = true; clearTimeout(slow); };
+  return fb.setDoc(fb.doc(fb.db, "prefs", id), applied).then(() => {
+    finish();
+    const u = unsavedFor(id); // a newer choice may be on its way
+    if (u && u.font === applied.font && u.size === applied.size) try { localStorage.removeItem(UNSAVED_KEY); } catch { /* private window */ }
+  }, (e) => {
+    finish();
     console.error(e);
-    mark(true);
     if (!quiet) toast("Saved on this device. It couldn't be saved to your account.");
   });
 }
-// On sign-in: the account's choice wins, unless this device has a newer one
-// that couldn't be saved. With none saved yet, the device's own choice (if it
-// isn't the default) becomes the account's.
+// On sign-in: this person's unsaved choice, if the device has one, is applied
+// and saved again. Otherwise their account's choice wins. With nothing saved
+// yet, the device's current look isn't copied into their account: it may be
+// someone else's.
 async function loadPrefs() {
   try {
-    let unsaved = false;
-    try { unsaved = localStorage.getItem("rune-type-unsaved") === me.id; } catch { /* private window */ }
-    const d = unsaved ? null : await fb.getDoc(fb.doc(fb.db, "prefs", me.id));
-    if (d?.exists()) setType(d.data().font, d.data().size, false);
-    else if (unsaved || typePref().font !== "rune" || typePref().size !== "default") await savePrefs(typePref(), true);
+    const u = unsavedFor(me.id);
+    if (u) {
+      savePrefs(setType(u.font, u.size, false), true); // not awaited: sign-in doesn't wait on it
+      return;
+    }
+    const d = await fb.getDoc(fb.doc(fb.db, "prefs", me.id));
+    if (d.exists()) setType(d.data().font, d.data().size, false);
   } catch (e) {
     console.error(e);
   }

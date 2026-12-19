@@ -276,7 +276,7 @@ export const PAGES = {
       ["storage", "What is stored in your browser", () => `<table><thead><tr><th>Name</th><th>Where</th><th>What it's for</th></tr></thead><tbody>
         <tr><td><code>rune-theme</code></td><td>Local storage</td><td>Remembers light, dark or match device</td></tr>
         <tr><td><code>rune-font</code>, <code>rune-size</code></td><td>Local storage</td><td>Remember your font and text size, so they show before the page appears</td></tr>
-        <tr><td><code>rune-type-unsaved</code></td><td>Local storage</td><td>Notes that your font or text size couldn't be saved to your account yet, so it's tried again</td></tr>
+        <tr><td><code>rune-type-unsaved</code></td><td>Local storage</td><td>Holds a font or text size that hasn't reached your account yet (offline, say), so it isn't lost and is sent again</td></tr>
         <tr><td><code>rune-shortcuts</code></td><td>Local storage</td><td>Remembers that you turned keyboard shortcuts off</td></tr>
         <tr><td><code>rune-draft</code></td><td>Local storage</td><td>The words of a post you haven't published. Publishing or logging out removes it</td></tr>
         <tr><td><code>rune-cleanup-…</code></td><td>Local storage</td><td>When your unused uploads were last tidied, so it happens once a day</td></tr>
