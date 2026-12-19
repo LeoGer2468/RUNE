@@ -1,6 +1,8 @@
 /* RUNE app. Auth and data live in Firebase (Auth + Firestore).
    Access rules are enforced on the server by firestore.rules, not here. */
 
+import { GAME_ICONS } from "./game-icons.js";
+
 const SDK = "https://www.gstatic.com/firebasejs/13.4.0";
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -2034,7 +2036,7 @@ document.addEventListener("play", (e) => {
 /* ─── Home ────────────────────────────────────────────────────────────── */
 // Home says once that RUNE has changed, until it's opened or dismissed.
 // Must match the first entry of UPDATES in pages.js.
-const LATEST_UPDATE = { id: "2026-12-19-b", date: "2026-12-19", title: "Longer videos, an Updates page, and easier on phones" };
+const LATEST_UPDATE = { id: "2026-12-19-b", date: "2026-12-19", title: "Spotify songs, game logos, longer videos and an Updates page" };
 const UPDATES_KEY = "rune-updates-seen";
 function updatesSeen() { try { return localStorage.getItem(UPDATES_KEY); } catch { return LATEST_UPDATE.id; } }
 function markUpdatesSeen() { try { localStorage.setItem(UPDATES_KEY, LATEST_UPDATE.id); } catch { /* private window */ } }
@@ -2507,24 +2509,41 @@ async function renderProfile(username) {
 /* ─── Profile extras: songs and games ─────────────────────────────────── */
 // Must match extrasOk() in firestore.rules.
 const SONGS_MAX = 5, GAMES_MAX = 8;
-// [name, what the name in it is called, dye]. No logos: they're other companies' marks.
+// [name, what the name in it is called, tile colour, logo colour]. Logos are in
+// game-icons.js; ones without a logo get their initials. Ids must match gameOk()
+// in firestore.rules.
 const GAMES = {
-  roblox: ["Roblox", "Username", "madder"], minecraft: ["Minecraft", "Username", "moss"], fortnite: ["Fortnite", "Epic display name", "woad"],
-  valorant: ["Valorant", "Riot ID", "madder"], league: ["League of Legends", "Riot ID", "ochre"], cs2: ["Counter-Strike 2", "Steam name", "walnut"],
-  apex: ["Apex Legends", "Username", "madder"], overwatch: ["Overwatch 2", "BattleTag", "ochre"], rocketleague: ["Rocket League", "Username", "woad"],
-  genshin: ["Genshin Impact", "UID", "orchil"], steam: ["Steam", "Profile name", "iron"], xbox: ["Xbox", "Gamertag", "moss"],
-  playstation: ["PlayStation", "PSN ID", "woad"], switch: ["Nintendo Switch", "Friend code", "madder"], epic: ["Epic Games", "Display name", "iron"],
-  other: ["Something else", "Name in the game", "weld"]
+  roblox: ["Roblox", "Username", "#1c1c1c", "#fff"], minecraft: ["Minecraft", "Username", "#3c8527", "#fff"],
+  fortnite: ["Fortnite", "Epic display name", "#1c1c1c", "#fff"], valorant: ["Valorant", "Riot ID", "#fa4454", "#fff"],
+  league: ["League of Legends", "Riot ID", "#0a1428", "#c28f2c"], cs2: ["Counter-Strike 2", "Steam name", "#1c1c1c", "#de9b35"],
+  apex: ["Apex Legends", "EA ID", "#1c1c1c", "#fff"], overwatch: ["Overwatch 2", "BattleTag", "#148eff", "#fff"],
+  rocketleague: ["Rocket League", "Epic display name", "#0b5ed7", "#fff"], genshin: ["Genshin Impact", "UID", "#4ea4dd", "#fff"],
+  pubg: ["PUBG", "Username", "#f4b942", "#1c1c1c"], dota2: ["Dota 2", "Steam name", "#bf2e1a", "#fff"],
+  steam: ["Steam", "Profile name", "#1b2838", "#fff"], epic: ["Epic Games", "Display name", "#313131", "#fff"],
+  xbox: ["Xbox", "Gamertag", "#107c10", "#fff"], playstation: ["PlayStation", "PSN ID", "#0070d1", "#fff"],
+  switch: ["Nintendo Switch", "Friend code", "#e60012", "#fff"], ubisoft: ["Ubisoft", "Ubisoft name", "#1c1c1c", "#fff"],
+  rockstar: ["Rockstar Games", "Social Club name", "#fcaf17", "#1c1c1c"], discord: ["Discord", "Username", "#5865f2", "#fff"],
+  twitch: ["Twitch", "Username", "#9146ff", "#fff"], other: ["Something else", "Name in the game", "var(--weld)", "var(--on-weld)"]
 };
-const songsOf = (p) => (Array.isArray(p.songs) ? p.songs.filter((x) => x && x.title && x.artist).slice(0, SONGS_MAX) : []);
+const songsOf = (p) => (Array.isArray(p.songs) ? p.songs.filter((x) => x && x.title && (x.artist || SPOTIFY_RE.test(x.link || ""))).slice(0, SONGS_MAX) : []);
 const gamesOf = (p) => (Array.isArray(p.games) ? p.games.filter((x) => x && Object.hasOwn(GAMES, x.game) && x.handle).slice(0, GAMES_MAX) : []);
 const ART_RE = /^https:\/\/is\d{1,2}-ssl\.mzstatic\.com\/image\/thumb\/[A-Za-z0-9/._~%-]{10,400}$/;
 const SONG_LINK_RE = /^https:\/\/music\.apple\.com\/[A-Za-z0-9/._~%?=&-]{5,400}$/;
 const PREVIEW_RE = /^https:\/\/audio-ssl\.itunes\.apple\.com\/[A-Za-z0-9/._~%-]{10,400}$/;
+// Spotify: a song added from a pasted link. Its cover comes from Spotify's oEmbed.
+const SPOTIFY_RE = /^https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]{22}$/;
+const SPOTIFY_ART_RE = /^https:\/\/(i\.scdn\.co|image-cdn-[a-z]{2}\.spotifycdn\.com)\/image\/[a-f0-9]{20,64}$/;
 // Apple's covers come in any size: ask for the one that's needed.
-const artAt = (url, px) => (ART_RE.test(url || "") ? url.replace(/\/\d+x\d+bb\.(jpg|png|webp)$/, `/${px}x${px}bb.jpg`) : "");
+const artAt = (url, px) => (ART_RE.test(url || "") ? url.replace(/\/\d+x\d+bb\.(jpg|png|webp)$/, `/${px}x${px}bb.jpg`) : SPOTIFY_ART_RE.test(url || "") ? url : "");
 const gameName = (g) => (g.game === "other" ? g.name : GAMES[g.game][0]);
-const gameTile = (g) => `<span class="game-tile dye-${GAMES[g.game][2]}" aria-hidden="true">${escapeHTML([...gameName(g)].filter((c) => /[\p{L}\p{N}]/u.test(c)).slice(0, 2).join("").toUpperCase() || "?")}</span>`;
+const initials = (name) => [...name.split(/\s+/).map((w) => [...w].find((c) => /[\p{L}\p{N}]/u.test(c)) || "")].join("").slice(0, 2).toUpperCase() || "?";
+// Minecraft has no free logo, so it gets a plain block: a cube with a green top.
+const BLOCK = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#7cbd4b" d="M12 2l9 5-9 5-9-5z"/><path fill="#866043" d="M3 7l9 5v10l-9-5z"/><path fill="#5f4430" d="M21 7l-9 5v10l9-5z"/><path fill="#5e9c35" d="M3 7l9 5 9-5v2.4l-9 5-9-5z"/></svg>`;
+function gameTile(g) {
+  const [, , bg, fg] = GAMES[g.game];
+  const logo = GAME_ICONS[g.game] ? `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="${GAME_ICONS[g.game]}"/></svg>` : g.game === "minecraft" ? BLOCK : `<b>${escapeHTML(initials(gameName(g)))}</b>`;
+  return `<span class="game-tile" style="--tile:${bg};--logo:${fg}" aria-hidden="true">${logo}</span>`;
+}
 function songCover(x, px, cls = "song-cover") {
   const art = artAt(x.art, px);
   return art ? `<img class="${cls}" src="${escapeHTML(art)}" alt="" loading="lazy" decoding="async" width="${px}" height="${px}">` : `<span class="${cls} no-art" aria-hidden="true">${icon("sound")}</span>`;
@@ -2537,9 +2556,14 @@ function extrasHTML(person) {
   return `<div class="profile-extras">
     ${songs.length ? `<section class="extras-block"><h2 class="extras-title">${icon("sound")}On repeat</h2>
       <ol class="song-list">${songs.map((x, i) => `<li class="song">
-        <span class="song-art">${songCover(x, 300)}${PREVIEW_RE.test(x.preview || "") ? `<button class="song-play" data-preview="${i}" data-owner="${escapeHTML(person.id)}" aria-label="Play a preview of ${escapeHTML(x.title)}" title="30-second preview">${icon("play")}</button>` : ""}</span>
-        <span class="song-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small>${SONG_LINK_RE.test(x.link || "") ? `<a class="text-button" href="${escapeHTML(x.link)}" target="_blank" rel="noopener noreferrer nofollow">Apple Music</a>` : ""}</span>
-      </li>`).join("")}</ol></section>` : ""}
+        <span class="song-art">${songCover(x, 300)}${SPOTIFY_RE.test(x.link || "")
+          ? `<button class="song-play" data-spotify="${i}" data-owner="${escapeHTML(person.id)}" aria-expanded="false" aria-controls="spotify-player" aria-label="Open the Spotify player for ${escapeHTML(x.title)}" title="Play in Spotify's player">${icon("play")}</button>`
+          : PREVIEW_RE.test(x.preview || "") ? `<button class="song-play" data-preview="${i}" data-owner="${escapeHTML(person.id)}" aria-label="Play a preview of ${escapeHTML(x.title)}" title="30-second preview">${icon("play")}</button>` : ""}</span>
+        <span class="song-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist || "On Spotify")}</small>${SPOTIFY_RE.test(x.link || "")
+          ? `<a class="text-button" href="${escapeHTML(x.link)}" target="_blank" rel="noopener noreferrer nofollow">Spotify</a>`
+          : SONG_LINK_RE.test(x.link || "") ? `<a class="text-button" href="${escapeHTML(x.link)}" target="_blank" rel="noopener noreferrer nofollow">Apple Music</a>` : ""}</span>
+      </li>`).join("")}</ol>
+      <div class="spotify-player" id="spotify-player" hidden></div></section>` : ""}
     ${games.length ? `<section class="extras-block"><h2 class="extras-title">${icon("game")}In rotation</h2>
       <ul class="game-list">${games.map((g) => `<li class="game">${gameTile(g)}
         <span class="game-text"><strong>${escapeHTML(gameName(g))}</strong><small>${escapeHTML(GAMES[g.game][1])}: <span class="game-handle">${escapeHTML(g.handle)}</span></small></span>
@@ -2575,6 +2599,26 @@ function stopPreview() {
   previewBtn = null;
 }
 window.addEventListener("hashchange", stopPreview);
+
+// Spotify's own player, opened under the covers when asked. It plays a preview,
+// or the whole song for someone signed in to Spotify, and only when pressed.
+function toggleSpotify(btn) {
+  const person = profiles.get(btn.dataset.owner);
+  const song = person && songsOf(person)[Number(btn.dataset.spotify)];
+  const box = $("#spotify-player");
+  if (!song || !box || !SPOTIFY_RE.test(song.link)) return;
+  const open = btn.getAttribute("aria-expanded") === "true";
+  stopPreview();
+  $$("[data-spotify]").forEach((b) => { b.setAttribute("aria-expanded", "false"); b.classList.remove("playing"); b.innerHTML = icon("play"); });
+  if (open) { box.hidden = true; box.innerHTML = ""; return; }
+  const id = song.link.split("/").pop();
+  box.innerHTML = `<iframe title="Spotify player: ${escapeHTML(song.title)}" src="https://open.spotify.com/embed/track/${id}?utm_source=generator&theme=0" width="100%" height="80" loading="lazy" allow="encrypted-media; clipboard-write" referrerpolicy="strict-origin"></iframe>
+    <button class="text-button" data-close-spotify>Close the player</button>`;
+  box.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+  btn.classList.add("playing");
+  btn.innerHTML = icon("close");
+}
 // A cover Apple has since taken down shows the plain tile instead of a broken image.
 document.addEventListener("error", (e) => {
   const img = e.target;
@@ -2593,10 +2637,19 @@ function extrasEditorHTML() {
   return `<h2>Songs and games</h2>
     <p class="muted">Shown on your profile. Changes here save as you make them.</p>
     <h3>On repeat <span class="muted">${songs.length}/${SONGS_MAX}</span></h3>
-    ${songs.length ? `<ol class="edit-list">${songs.map((x, i) => `<li>${songCover(x, 96, "song-cover small")}<span class="edit-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small></span><span class="edit-actions">${move("song", i, songs.length)}</span></li>`).join("")}</ol>` : `<p class="field-hint">No songs yet.</p>`}
-    ${songs.length < SONGS_MAX ? `<label for="song-search">Find a song</label>
+    ${songs.length ? `<ol class="edit-list">${songs.map((x, i) => `<li>${songCover(x, 96, "song-cover small")}<span class="edit-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist || "On Spotify")}</small></span><span class="edit-actions">${move("song", i, songs.length)}</span></li>`).join("")}</ol>` : `<p class="field-hint">No songs yet.</p>`}
+    ${songs.length < SONGS_MAX ? `<form id="spotify-form" class="spotify-form" novalidate>
+      <span class="grow"><label for="spotify-link">Paste a Spotify link</label>
+      <input id="spotify-link" name="link" inputmode="url" autocomplete="off" placeholder="https://open.spotify.com/track/…" aria-describedby="spotify-hint"></span>
+      <span><label for="spotify-artist">Artist <span class="muted">(optional)</span></label>
+      <input id="spotify-artist" name="artist" maxlength="120" autocomplete="off"></span>
+      <button class="outline-button" type="submit">${icon("plus")}Add</button>
+    </form>
+    <p class="field-hint" id="spotify-hint">In Spotify, open a song's menu and choose Share, then Copy song link. RUNE asks Spotify for its title and cover.</p>
+    <p class="error" id="spotify-error" role="alert"></p>
+    <label for="song-search">Or search Apple Music</label>
     <div class="search-field">${icon("search")}<input id="song-search" type="search" autocomplete="off" placeholder="A title, an artist, or both" aria-describedby="song-search-hint"></div>
-    <p class="field-hint" id="song-search-hint">Searches Apple's music catalogue, which is where the covers come from. What you type is sent to Apple.</p>
+    <p class="field-hint" id="song-search-hint">What you type is sent to Apple. Some networks and ad blockers stop it; a Spotify link works instead.</p>
     <ul class="song-results" id="song-results" aria-live="polite"></ul>` : ""}
     <h3>In rotation <span class="muted">${games.length}/${GAMES_MAX}</span></h3>
     ${games.length ? `<ol class="edit-list">${games.map((g, i) => `<li>${gameTile(g)}<span class="edit-text"><strong>${escapeHTML(gameName(g))}</strong><small>${escapeHTML(g.handle)}</small></span><span class="edit-actions">${move("game", i, games.length)}</span></li>`).join("")}</ol>` : `<p class="field-hint">No games yet.</p>`}
@@ -2661,7 +2714,7 @@ function searchSongs(q) {
         : `<li class="muted">Nothing by that name. Try fewer words.</li>`;
     } catch (e) {
       console.error(e);
-      if (token === songSearchToken) box.innerHTML = `<li class="muted">The search didn't work. Check your connection and try again.</li>`;
+      if (token === songSearchToken) box.innerHTML = `<li class="muted">Apple's search didn't answer. Something on this network or in this browser (an ad blocker, say) may be stopping it. Paste a Spotify link above instead.</li>`;
     }
   }, 350);
 }
@@ -2674,6 +2727,49 @@ function addSong(btn) {
   btn.disabled = true;
   saveExtras({ songs: [...songs, song] }, (box) => { box.querySelector("#song-search")?.focus(); toast(`Added ${song.title}`); });
 }
+// A Spotify link, as shared from the app or the web player.
+function spotifyTrack(text) {
+  const t = text.trim();
+  const uri = /^spotify:track:([A-Za-z0-9]{22})$/.exec(t);
+  if (uri) return { id: uri[1] };
+  let url;
+  try { url = new URL(/^https?:\/\//i.test(t) ? t : "https://" + t); } catch { return { error: "That doesn't look like a link." }; }
+  if (url.hostname === "spotify.link" || url.hostname.endsWith(".app.link")) return { error: "That's a short link, which RUNE can't open. In Spotify, use Share, then Copy song link, and paste that." };
+  if (url.hostname !== "open.spotify.com") return { error: "That isn't a Spotify link. It should start with open.spotify.com." };
+  const m = /^\/(?:intl-[a-z-]+\/)?(track|album|playlist|artist|episode|show)\/([A-Za-z0-9]{22})/.exec(url.pathname);
+  if (!m) return { error: "That Spotify link doesn't point at a song." };
+  if (m[1] !== "track") return { error: `That's a link to ${m[1] === "artist" ? "an artist" : `${m[1] === "album" ? "an" : "a"} ${m[1]}`}. Copy the link to one song.` };
+  return { id: m[2] };
+}
+async function addSpotify(form) {
+  const err = (m) => ($("#spotify-error").textContent = m);
+  err("");
+  const songs = songsOf(me);
+  if (songs.length >= SONGS_MAX) return err(`${SONGS_MAX} songs is the most.`);
+  const raw = form.elements.link.value;
+  if (!raw.trim()) return form.elements.link.focus();
+  const { id, error } = spotifyTrack(raw);
+  if (error) return err(error);
+  const link = `https://open.spotify.com/track/${id}`;
+  if (songs.some((x) => x.link === link)) return err("That one's already there.");
+  const btn = form.querySelector("[type=submit]");
+  btn.disabled = true;
+  try {
+    const res = await fetch(`https://open.spotify.com/oembed?url=${encodeURIComponent(link)}`);
+    if (!res.ok) throw new Notice(res.status === 404 ? "Spotify doesn't know that song. Check the link." : "Spotify didn't answer. Try again in a moment.");
+    const data = await res.json();
+    const title = String(data.title || "").trim().slice(0, 120);
+    if (!title) throw new Notice("Spotify didn't say what that song is called. Try another link.");
+    const artist = form.elements.artist.value.trim().slice(0, 120);
+    const song = { title, artist, art: SPOTIFY_ART_RE.test(data.thumbnail_url || "") ? data.thumbnail_url : "", link, preview: "" };
+    await saveExtras({ songs: [...songs, song] }, (box) => { box.querySelector("#spotify-link")?.focus(); toast(`Added ${title}`); });
+  } catch (e) {
+    console.error(e);
+    err(e instanceof Notice ? e.message : "Spotify couldn't be reached. Something on this network or in this browser may be blocking it.");
+    btn.disabled = false;
+  }
+}
+
 function addGame(form) {
   const game = form.elements.game.value;
   const handle = form.elements.handle.value.trim();
@@ -3762,6 +3858,8 @@ page.addEventListener("click", (e) => {
   else if (d.extra) extraAction(t);
   else if (d.addSong) addSong(t);
   else if (d.preview) playPreview(t);
+  else if (d.spotify) toggleSpotify(t);
+  else if ("closeSpotify" in d) { const open = $("[data-spotify][aria-expanded=true]"); if (open) { toggleSpotify(open); open.focus(); } }
   else if (d.copyHandle) navigator.clipboard.writeText(d.copyHandle).then(() => toast(`Copied ${d.copyHandle}`), () => toast("Couldn't copy it."));
   else if (d.followAnswer) { t.disabled = true; answerFollow(...d.followAnswer.split("/")); }
   else if (d.privacyAll) setPostsPrivacy(t, d.privacyAll === "private");
@@ -3897,6 +3995,7 @@ page.addEventListener("submit", async (e) => {
   }
   if (f.id === "profile-form") return saveProfile(f);
   if (f.id === "game-form") return addGame(f);
+  if (f.id === "spotify-form") return addSpotify(f);
   const admin = { "admin-add-mod": addModerator, "admin-add-channel": addChannel, "admin-filter": saveFilter }[f.id];
   if (admin) {
     btn.disabled = true;

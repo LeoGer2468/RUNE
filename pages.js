@@ -5,7 +5,7 @@
    Keep the Privacy and Cookie pages true to the code: if you change what is
    stored or which services are used, change them here too. */
 
-const UPDATED = "2026-12-13";
+const UPDATED = "2026-12-19";
 const contact = () => {
   const email = window.RUNE_CONFIG?.contactEmail || "";
   return /^[^\s@<>"']+@[^\s@<>"']+$/.test(email) ? email : "";
@@ -23,10 +23,12 @@ const uploadsOn = () => /^https:\/\//.test(window.RUNE_CONFIG?.mediaUrl || "");
 // What changed, newest first: [id, date, title, html]. The first entry's id is
 // what the "RUNE was updated" note on Home compares against, so add new ones at the top.
 export const UPDATES = [
-  ["2026-12-19-b", "2026-12-19", "Longer videos, this page, and easier on phones", () => `${list(
+  ["2026-12-19-b", "2026-12-19", "Spotify songs, game logos, longer videos and this page", () => `${list(
     uploadsOn()
       ? "<strong>Videos can run to a minute and a half.</strong> Posts and Clips take one video up to 1:30 and 90 MB, as MP4, MOV or WebM."
       : "<strong>Videos will run to a minute and a half</strong> (up to 90 MB) once photo and video uploads open. Until then, the composer says they're off.",
+    "<strong>Songs from Spotify.</strong> Paste a Spotify song link in Settings to add it to your profile with its cover. Visitors can play it in Spotify's own player. Apple Music search is still there as a second way.",
+    "<strong>Game logos.</strong> Games in rotation show their logos, and Discord, Twitch, PUBG, Dota 2, Ubisoft and Rockstar can be added too.",
     "<strong>This Updates page</strong>, so changes are written down somewhere. Home mentions it once when something new arrives.",
     "<strong>Bigger targets on touch screens.</strong> Buttons, post times and names are at least 44 pixels to a fingertip.",
     "<strong>Less motion if you ask for it.</strong> If your device is set to reduce motion, RUNE stops its slides and fades.",
@@ -205,13 +207,21 @@ export const PAGES = {
         "<strong>Other files</strong> are sent as they are, with their names. Documents often record who wrote them. We don't scan files for viruses.",
         "Everything gets a long random address. Anyone who has the address can open it, even without an account, and even if it was sent in a private message or community."
       )}`],
+      ["music", "Songs on profiles", () => `<p>Songs you add to your profile are found through Apple or Spotify, and only their title, artist, cover address and link are stored on your profile.</p>${list(
+        "<strong>Searching Apple Music</strong> sends what you type to Apple, from your browser.",
+        "<strong>Pasting a Spotify link</strong> sends that link to Spotify, which tells RUNE the song's title and cover.",
+        "<strong>Covers</strong> are loaded from Apple's or Spotify's servers whenever someone views your profile, so those companies see the viewer's IP address.",
+        "<strong>Spotify's player</strong> only loads when someone presses play on a Spotify song. It's Spotify's own page inside RUNE, and Spotify's terms and cookies apply to it."
+      )}`],
       ["reports", "Reports and moderation", () => `<p>A report holds who sent it, who and what it's about, the text concerned, the reason and anything you add. You and RUNE's moderators can read it. The person you report can't.</p><p>When a moderator removes a post or reply, a full copy is kept so that it can be put back. Its author and the moderators can read the copy. Every moderator action is logged with a reason. If an account is suspended, the reason and end date are kept, and its owner can read them.</p>`],
       ["device", "On your device", () => `<p>RUNE stores a few things in your browser: your theme, whether shortcuts are off, the post you're part way through writing, the time of the last upload clean-up, and Firebase's sign-in details. The <a href="#/cookies">Cookie Policy</a> lists them.</p>`],
       ["others", "Companies that handle data for us", () => `<table><thead><tr><th>Company</th><th>What for</th></tr></thead><tbody>
         <tr><td>Google (Firebase)</td><td>Sign-in, the database, hosting this website, and sending account emails</td></tr>
         <tr><td>Google (Fonts)</td><td>Delivering the typefaces; your browser asks Google for them directly</td></tr>
         <tr><td>Cloudflare</td><td>Running the upload service</td></tr>
-        <tr><td>Cloudinary</td><td>Storing, converting and delivering photos, clips and files</td></tr></tbody></table>
+        <tr><td>Cloudinary</td><td>Storing, converting and delivering photos, clips and files</td></tr>
+        <tr><td>Apple</td><td>Song search, covers and 30-second previews for profile songs</td></tr>
+        <tr><td>Spotify</td><td>Song titles and covers from pasted links, and its player for profile songs</td></tr></tbody></table>
         <p>Each receives your IP address when your browser contacts it, and has its own privacy terms. They may process data outside your country.</p>${review("Confirm data-processing agreements, storage locations and the rules for sending data abroad.")}`],
       ["keeping", "How long things are kept", () => `${list(
         "Your account, posts, replies and messages stay until they're deleted. Nothing expires by itself.",
@@ -254,7 +264,7 @@ export const PAGES = {
     title: "Cookie Policy", group: "legal",
     intro: "RUNE's own code sets no cookies. It does keep a few small things in your browser.",
     sections: [
-      ["cookies", "Cookies", () => `<p>We don't set cookies for advertising, analytics or anything else. The services that deliver sign-in, fonts and media could set their own when your browser contacts them; their policies cover those.</p>${review("Check what Google and Cloudinary set in the live site, in each country where RUNE is offered, and whether any of it needs consent.")}`],
+      ["cookies", "Cookies", () => `<p>We don't set cookies for advertising, analytics or anything else. The services that deliver sign-in, fonts and media could set their own when your browser contacts them; their policies cover those. Spotify's player, which loads only when someone presses play on a profile song, may set Spotify's own.</p>${review("Check what Google, Cloudinary and Spotify set in the live site, in each country where RUNE is offered, and whether any of it needs consent.")}`],
       ["storage", "What is stored in your browser", () => `<table><thead><tr><th>Name</th><th>Where</th><th>What it's for</th></tr></thead><tbody>
         <tr><td><code>rune-theme</code></td><td>Local storage</td><td>Remembers light, dark or match device</td></tr>
         <tr><td><code>rune-shortcuts</code></td><td>Local storage</td><td>Remembers that you turned keyboard shortcuts off</td></tr>

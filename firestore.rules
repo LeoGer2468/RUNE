@@ -460,16 +460,22 @@ service cloud.firestore {
           && (games.size() < 7 || gameOk(games[6])) && (games.size() < 8 || gameOk(games[7]));
       }
       function shortText(t, max) { return t is string && t.size() <= max; }
+      // A song comes from Apple's search (cover, link, preview) or a pasted Spotify
+      // link (cover and link; the artist is optional, since Spotify doesn't say).
       function songOk(x) {
+        let spotify = x.get('link', '').matches('^https://open[.]spotify[.]com/track/[A-Za-z0-9]{22}$');
         return x is map && x.keys().hasOnly(['title', 'artist', 'art', 'link', 'preview'])
-          && validText(x.title, 120) && validText(x.artist, 120)
-          && (x.get('art', '') == '' || x.art.matches('^https://is[0-9]{1,2}-ssl[.]mzstatic[.]com/image/thumb/[A-Za-z0-9/._~%-]{10,400}$'))
-          && (x.get('link', '') == '' || x.link.matches('^https://music[.]apple[.]com/[A-Za-z0-9/._~%?=&-]{5,400}$'))
-          && (x.get('preview', '') == '' || x.preview.matches('^https://audio-ssl[.]itunes[.]apple[.]com/[A-Za-z0-9/._~%-]{10,400}$'));
+          && validText(x.title, 120)
+          && (validText(x.get('artist', ''), 120) || (spotify && x.get('artist', '') == ''))
+          && (x.get('art', '') == '' || x.art.matches('^https://is[0-9]{1,2}-ssl[.]mzstatic[.]com/image/thumb/[A-Za-z0-9/._~%-]{10,400}$')
+              || (spotify && x.art.matches('^https://(i[.]scdn[.]co|image-cdn-[a-z]{2}[.]spotifycdn[.]com)/image/[a-f0-9]{20,64}$')))
+          && (x.get('link', '') == '' || spotify || x.link.matches('^https://music[.]apple[.]com/[A-Za-z0-9/._~%?=&-]{5,400}$'))
+          && (x.get('preview', '') == '' || (!spotify && x.preview.matches('^https://audio-ssl[.]itunes[.]apple[.]com/[A-Za-z0-9/._~%-]{10,400}$')));
       }
       function gameOk(x) {
         return x is map && x.keys().hasOnly(['game', 'name', 'handle'])
-          && x.game in ['roblox', 'minecraft', 'fortnite', 'valorant', 'league', 'cs2', 'apex', 'overwatch', 'rocketleague', 'genshin', 'steam', 'xbox', 'playstation', 'switch', 'epic', 'other']
+          // One pattern rather than a list: eight games of list lookups run past Firestore's evaluation limit.
+          && x.game is string && x.game.matches('^(roblox|minecraft|fortnite|valorant|league|cs2|apex|overwatch|rocketleague|genshin|pubg|dota2|steam|epic|xbox|playstation|switch|ubisoft|rockstar|discord|twitch|other)$')
           && (x.game == 'other' ? validText(x.name, 40) : x.get('name', '') == '')
           && validText(x.handle, 40);
       }

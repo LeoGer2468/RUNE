@@ -1230,7 +1230,19 @@ button.attach-button { border: 0; background: none; font: inherit; font-size: va
 .song-text .text-button { justify-self: start; font-size: var(--t-xs); margin-top: 2px; }
 .game-list { display: grid; gap: 4px; }
 .game { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 6px 0; }
-.game-tile { display: grid; place-items: center; width: 44px; height: 44px; background: var(--dye); color: var(--on-dye); font-weight: 800; font-size: var(--t-s); letter-spacing: .02em; clip-path: polygon(0 5px, 100% 0, 100% calc(100% - 5px), 0 100%); flex: none; }
+.game-tile { display: grid; place-items: center; width: 44px; height: 44px; background: var(--tile); color: var(--logo); font-size: var(--t-s); letter-spacing: .02em; clip-path: polygon(0 5px, 100% 0, 100% calc(100% - 5px), 0 100%); flex: none; }
+.game-tile svg { width: 24px; height: 24px; }
+.game-tile b { font-weight: 800; }
+.spotify-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 12px; margin-top: 12px; }
+.spotify-form > span { display: grid; gap: 6px; flex: 1 1 140px; }
+.spotify-form > .grow { flex: 3 1 240px; }
+.spotify-form label { font-size: var(--t-s); font-weight: 600; }
+.spotify-form input { width: 100%; min-height: 44px; padding: 0 12px; }
+.spotify-form .outline-button { min-height: 44px; gap: 6px; }
+#spotify-error:empty { display: none; }
+#extras-editor > label[for="song-search"] { margin-top: 22px; }
+.spotify-player { margin-top: 16px; display: grid; gap: 6px; justify-items: start; }
+.spotify-player iframe { width: 100%; max-width: 560px; height: 80px; border: 0; border-radius: 0; background: var(--sunken); }
 .game-handle { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
 .field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .field-pair label { display: block; font-size: var(--t-s); font-weight: 600; margin: 18px 0 6px; }

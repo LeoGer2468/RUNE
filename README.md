@@ -10,7 +10,7 @@ firebase deploy --only firestore,hosting
 
 Always publish the rules and the site together. Posting, replying, messaging, following and reporting each write a rate-limit record that the rules insist on, so an old site with new rules (or the reverse) can't post.
 
-Only the site files (`index.html`, `app.js`, `communities.js`, `calls.js`, `pages.js`, `theme.js`, `styles.css`, `config.js`, `icon.svg`, `manifest.webmanifest`) are published; `firebase.json` lists what's excluded.
+Only the site files (`index.html`, `app.js`, `communities.js`, `calls.js`, `game-icons.js`, `pages.js`, `theme.js`, `styles.css`, `config.js`, `icon.svg`, `manifest.webmanifest`) are published; `firebase.json` lists what's excluded.
 
 ## Setup
 
@@ -191,7 +191,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - **Who can reply**: everyone, people you follow, friends, or nobody, chosen per post
 - **Editing replies**, which marks them as edited
 - Changing your email (with confirmation sent to the new address) and password, and **downloading your data** as a file, from Settings
-- **Profile extras** (Settings > Songs and games): pronouns, a status line, up to five songs "on repeat" and up to eight games "in rotation" with the name used in each (Roblox, Minecraft, Fortnite, Valorant and others, or any game by name). Songs are found through Apple's public song search, which supplies the cover, an Apple Music link and a 30-second preview that plays only when tapped. Nothing is copied: covers load from Apple's servers, and the rules only accept addresses there. What someone types in the song search is sent to Apple.
+- **Profile extras** (Settings > Songs and games): pronouns, a status line, up to five songs "on repeat" and up to eight games "in rotation" with the name used in each (Roblox, Minecraft, Fortnite, Valorant and others, or any game by name). Songs come from a pasted Spotify link (Spotify's oEmbed gives the title and cover; the artist is typed, optionally; visitors can open Spotify's own player) or from Apple's public song search (cover, Apple Music link and a 30-second preview). Both work from the browser with no keys. Nothing is copied: covers load from Apple's or Spotify's servers, and the rules only accept addresses there. Games show their logos, from [Simple Icons](https://simpleicons.org) (CC0) in `game-icons.js`; Minecraft, Xbox and Nintendo Switch have none there, because their owners asked for removal, so they get a plain block or their initials. The logos are their owners' trademarks, shown only to say which service a username belongs to.
 - **Private accounts** (Settings > Privacy): new posts, and the replies under them, are for followers only, and each new follower asks first. Requests come with Approve and Decline on the Notifications page and in Settings. People already following stay. Posts keep the privacy they were written with; Settings has buttons to make all of them private or public. A private post can't be quoted. Replies someone wrote on other people's public posts stay public
 - **Group conversations**: up to 20 people, with a name. Whoever starts one owns it and can remove people. Anyone in it can invite, but only people who would take a message from them, and each person joins by accepting. Leaving hands ownership to someone else; the last one out closes it. Messages from people you've blocked or muted are hidden there
 - **Voice and video calls**, one to one, between people with an accepted conversation (the buttons are at the top of it). Sound and picture go straight between the two browsers (WebRTC); Firestore only carries the setup. There's no relay (TURN) server, so people on some strict office, school or mobile networks can't connect, and the call says so. Unanswered calls stop ringing after 45 seconds
@@ -263,7 +263,7 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - Posts, replies, messages and communities must have Firestore's own kind of id, and the app ignores anything else, so no id can carry code into the page.
 - A poll's counts start at zero and change only with a vote, one per person. A friendship needs a request from the other person, deleted in the same write.
 - The site sends a Content-Security-Policy and other security headers (`firebase.json`). If you add a script, font or media host, add it there too. Inline scripts are refused, which is why the theme script is `theme.js`. Other sites are told only `runeonline.web.app`, never which page someone came from (`Referrer-Policy: strict-origin`, and `noreferrer` on links people post), and the browser refuses features RUNE never uses (location, payments, motion sensors, screen capture, USB and the rest). Camera and microphone are for calls only.
-- Profile songs can only point at Apple's servers (covers, Apple Music links, previews), and games only at the list in `extrasOk()`.
+- Profile songs can only point at Apple's or Spotify's servers (covers, links, previews), and games only at the ids in `gameOk()`.
 - Once the media Worker is deployed, narrow `https://*.workers.dev` in the policy's `connect-src` to its own address.
 
 **Deploy the rules and the site together** (`firebase deploy --only firestore,hosting`): the new app needs the new rules, and the new rules refuse some writes the old app made.
