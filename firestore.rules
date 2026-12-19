@@ -316,10 +316,12 @@ service cloud.firestore {
         && request.resource.data.font in ['rune', 'system', 'book', 'comic', 'hand', 'typewriter', 'easy']
         && request.resource.data.size in ['small', 'default', 'large', 'largest'];
     }
-    // Channels made by admins, beside the starting ones in channelIds().
+    // Channels made by admins, beside the starting ones in channelIds(). A
+    // document with a starting channel's id holds an admin's edit of it (name,
+    // description, colour); deleting it puts the original back.
     match /channels/{id} {
       allow read: if signedIn();
-      allow create, update: if isAdmin() && id.matches('^[a-z0-9]{2,24}$') && !(id in channelIds())
+      allow create, update: if isAdmin() && id.matches('^[a-z0-9]{2,24}$')
         && request.resource.data.keys().hasOnly(['name', 'description', 'dye', 'createdBy', 'createdAt'])
         && validText(request.resource.data.name, 40)
         && request.resource.data.description is string && request.resource.data.description.size() <= 200
@@ -360,8 +362,8 @@ service cloud.firestore {
       allow create: if isMod()
         && request.resource.data.keys().hasOnly(['modId', 'action', 'targetId', 'targetUid', 'postId', 'reportId', 'reason', 'at'])
         && request.resource.data.modId == uid()
-        && request.resource.data.action in ['remove_post', 'restore_post', 'remove_comment', 'restore_comment', 'remove_message', 'remove_community', 'suspend', 'unsuspend', 'dismiss_report', 'reopen_report', 'close_appeal', 'add_mod', 'remove_mod', 'add_channel', 'remove_channel', 'set_filter']
-        && (!(request.resource.data.action in ['add_mod', 'remove_mod', 'add_channel', 'remove_channel', 'set_filter']) || isAdmin())
+        && request.resource.data.action in ['remove_post', 'restore_post', 'remove_comment', 'restore_comment', 'remove_message', 'remove_community', 'suspend', 'unsuspend', 'dismiss_report', 'reopen_report', 'close_appeal', 'add_mod', 'remove_mod', 'add_channel', 'remove_channel', 'edit_channel', 'reset_channel', 'set_filter']
+        && (!(request.resource.data.action in ['add_mod', 'remove_mod', 'add_channel', 'remove_channel', 'edit_channel', 'reset_channel', 'set_filter']) || isAdmin())
         && request.resource.data.targetId is string && request.resource.data.targetUid is string
         && request.resource.data.postId is string && request.resource.data.reportId is string
         && validText(request.resource.data.reason, 500)

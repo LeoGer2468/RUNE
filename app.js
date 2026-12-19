@@ -561,10 +561,17 @@ async function loadChannels() {
   const { collection, query, where, getDocs, getCountFromServer, db } = fb;
   const members = collection(db, "channelMembers");
   const made = await getDocs(collection(db, "channels")).catch((e) => { console.error(e); return { docs: [] }; });
+  // A document with a starting channel's id is an admin's edit of it.
+  const edits = new Map(made.docs.filter((d) => CHANNELS.some((c) => c.id === d.id)).map((d) => [d.id, d.data()]));
+  const starting = CHANNELS.map((c) => {
+    const e = edits.get(c.id);
+    if (!e) return c;
+    return { ...c, name: String(e.name || "").trim() ? String(e.name) : c.name, description: typeof e.description === "string" ? e.description : c.description, dye: DYES.includes(e.dye) ? e.dye : c.dye, edited: true };
+  });
   const extra = made.docs
     .filter((d) => CHANNEL_ID_RE.test(d.id) && !CHANNELS.some((c) => c.id === d.id))
     .map((d) => ({ id: d.id, name: String(d.data().name || d.id), description: String(d.data().description || ""), dye: DYES.includes(d.data().dye) ? d.data().dye : "iron", custom: true }));
-  const all = [...CHANNELS, ...extra].sort((a, b) => a.name.localeCompare(b.name));
+  const all = [...starting, ...extra].sort((a, b) => a.name.localeCompare(b.name));
   const [mine, ...counts] = await Promise.all([
     getDocs(query(members, where("uid", "==", me.id))),
     ...all.map((c) => getCountFromServer(query(members, where("channelId", "==", c.id))))
@@ -4054,7 +4061,7 @@ page.addEventListener("submit", async (e) => {
   if (f.id === "profile-form") return saveProfile(f);
   if (f.id === "game-form") return addGame(f);
   if (f.id === "spotify-form") return addSpotify(f);
-  const admin = { "admin-add-mod": addModerator, "admin-add-channel": addChannel, "admin-filter": saveFilter }[f.id];
+  const admin = { "admin-add-mod": addModerator, "admin-add-channel": addChannel, "admin-edit-channel": editChannel, "admin-filter": saveFilter }[f.id];
   if (admin) {
     btn.disabled = true;
     try { await admin(f); renderPage(); } catch (err) { fail(err); } finally { btn.disabled = false; }
@@ -5035,7 +5042,7 @@ const ACTIONS = {
   remove_message: "Removed a message by", remove_community: "Took down a community run by",
   suspend: "Suspended", unsuspend: "Lifted the suspension of", dismiss_report: "Took no action on a report about", reopen_report: "Reopened a report about",
   close_appeal: "Answered an appeal from", add_mod: "Made a moderator:", remove_mod: "Stopped this person moderating:",
-  add_channel: "Made a channel", remove_channel: "Deleted a channel", set_filter: "Changed the word filter"
+  add_channel: "Made a channel", remove_channel: "Deleted a channel", edit_channel: "Edited a channel", reset_channel: "Reset a channel", set_filter: "Changed the word filter"
 };
 function logAction(batch, action, { targetId, targetUid, postId = "", reportId = "", reason }) {
   const { doc, collection, serverTimestamp, db } = fb;
@@ -5168,6 +5175,24 @@ async function adminAction(btn) {
     }
     return;
   }
+  if (what === "editChannel" || what === "cancelEdit") {
+    editingChannel = what === "editChannel" ? id : null;
+    await renderPage();
+    if (editingChannel) $("#ch-edit-name")?.focus();
+    return;
+  }
+  if (what === "resetChannel") {
+    if (!confirmed(btn, "Put it back as it was?")) return;
+    btn.disabled = true;
+    try {
+      await resetChannel(id);
+      renderPage();
+    } catch (e) {
+      btn.disabled = false;
+      fail(e);
+    }
+    return;
+  }
   if (!confirmed(btn, what === "removeMod" ? "Stop them moderating?" : "Delete it?")) return;
   btn.disabled = true;
   try {
@@ -5202,7 +5227,7 @@ async function addModerator(form) {
 }
 async function addChannel(form) {
   const f = form.elements;
-  const id = f.id.value.trim().toLowerCase(), name = f.name.value.trim();
+  const id = f.address.value.trim().toLowerCase(), name = f.name.value.trim(); // not "id": a field called id hides the form's own id
   if (!CHANNEL_ID_RE.test(id)) throw new Notice("The address is 2 to 24 lowercase letters and numbers.");
   if (channels.some((c) => c.id === id)) throw new Notice("There's already a channel at that address.");
   if (!name) throw new Notice("Give it a name.");
@@ -5227,6 +5252,48 @@ async function saveFilter(form) {
   await batch.commit();
   setFilter(words.length ? { words } : null);
   toast(words.length ? "Filter saved" : "Filter emptied");
+}
+
+let editingChannel = null; // the channel whose edit form is open in Moderation › Channels
+function channelEditHTML(c) {
+  return `<li class="mod-card"><form id="admin-edit-channel" class="admin-form" data-channel="${c.id}"><label for="ch-edit-name">Edit #/c/${c.id}</label>
+      <input id="ch-edit-name" name="name" required maxlength="40" value="${escapeHTML(c.name)}">
+      <input name="description" maxlength="200" value="${escapeHTML(c.description)}" placeholder="One line about it" aria-label="Description">
+      <fieldset class="dye-pick"><legend>Colour</legend>${DYES.map((d) => `<label class="dye-${d}" title="${d}"><input type="radio" name="dye" value="${d}" ${c.dye === d ? "checked" : ""}><span class="visually-hidden">${d}</span></label>`).join("")}</fieldset>
+      <div class="mod-actions"><button class="primary" type="submit">Save</button><button class="outline-button" type="button" data-admin="cancelEdit/${c.id}">Cancel</button></div></form></li>`;
+}
+// An admin's edit of any channel. A starting channel's first edit makes its
+// document; resetting deletes it again.
+async function editChannel(form) {
+  const f = form.elements, id = form.dataset.channel;
+  const c = channels.find((x) => x.id === id);
+  if (!c) throw new Notice("That channel isn't there any more.");
+  const name = f.name.value.trim(), description = f.description.value.trim();
+  if (!name) throw new Notice("Give it a name.");
+  if (name.length > 40) throw new Notice("Names are up to 40 characters.");
+  if (description.length > 200) throw new Notice("The description is up to 200 characters.");
+  if (!DYES.includes(f.dye.value)) throw new Notice("Pick one of the colours.");
+  const dye = f.dye.value;
+  if (name === c.name && description === c.description && dye === c.dye) throw new Notice("Nothing changed.");
+  const { doc, writeBatch, serverTimestamp, db } = fb;
+  const batch = writeBatch(db);
+  logAction(batch, "edit_channel", { targetId: id, targetUid: "", reason: `Edited #/c/${id}` });
+  const ref = doc(db, "channels", id);
+  if (c.custom || c.edited) batch.update(ref, { name, description, dye });
+  else batch.set(ref, { name, description, dye, createdBy: me.id, createdAt: serverTimestamp() });
+  await batch.commit();
+  editingChannel = null;
+  await loadChannels();
+  toast(`${name} saved`);
+}
+async function resetChannel(id) {
+  const { doc, writeBatch, db } = fb;
+  const batch = writeBatch(db);
+  logAction(batch, "reset_channel", { targetId: id, targetUid: "", reason: `Reset #/c/${id}` });
+  batch.delete(doc(db, "channels", id));
+  await batch.commit();
+  await loadChannels();
+  toast("Back to how it was");
 }
 
 const MOD_TABS = { reports: "Reports", closed: "Closed", removed: "Removed", suspended: "Suspended", appeals: "Appeals", log: "Log" };
@@ -5282,14 +5349,14 @@ async function renderModeration(tab = "reports") {
       <input name="reason" maxlength="500" placeholder="Why (goes in the log)" aria-label="Why"><button class="primary" type="submit">Add to the team</button></form></li>`);
     none = ["", ""];
   } else if (tab === "channels") {
-    const made = channels.filter((c) => c.custom);
     items = [`<li class="mod-card"><form id="admin-add-channel" class="admin-form"><label for="ch-name">Open a channel</label>
       <input id="ch-name" name="name" required maxlength="40" placeholder="Name, e.g. Books">
-      <div class="handle-input"><span>#/c/</span><input name="id" required maxlength="24" pattern="[a-z0-9]{2,24}" placeholder="books" aria-label="Address" spellcheck="false" autocapitalize="none"></div>
+      <div class="handle-input"><span>#/c/</span><input name="address" required maxlength="24" pattern="[a-z0-9]{2,24}" placeholder="books" aria-label="Address" spellcheck="false" autocapitalize="none"></div>
       <input name="description" maxlength="200" placeholder="One line about it" aria-label="Description">
       <fieldset class="dye-pick"><legend>Colour</legend>${DYES.map((d, i) => `<label class="dye-${d}" title="${d}"><input type="radio" name="dye" value="${d}" ${i === 1 ? "checked" : ""}><span class="visually-hidden">${d}</span></label>`).join("")}</fieldset>
       <button class="primary" type="submit">Open it</button></form></li>`,
-      ...made.map((c) => card(`${channelTile(c)} <a class="text-button" href="#/c/${c.id}">${escapeHTML(c.name)}</a> <span class="muted">${plural(c.members, "member")}</span>`, c.description, "", `<button class="outline-button danger" data-admin="removeChannel/${c.id}">Delete</button>`))];
+      ...channels.map((c) => c.id === editingChannel ? channelEditHTML(c) : card(`${channelTile(c)} <a class="text-button" href="#/c/${c.id}">${escapeHTML(c.name)}</a> <span class="muted">${plural(c.members, "member")}${c.edited ? " · edited" : ""}</span>`, c.description, "",
+        `<button class="outline-button" data-admin="editChannel/${c.id}">Edit</button>${c.edited ? `<button class="outline-button" data-admin="resetChannel/${c.id}">Reset</button>` : ""}${c.custom ? `<button class="outline-button danger" data-admin="removeChannel/${c.id}">Delete</button>` : ""}`))];
     none = ["", ""];
   } else if (tab === "upkeep") {
     items = [`<li class="mod-card"><p class="mod-head"><strong>Search and privacy for older posts</strong></p>
