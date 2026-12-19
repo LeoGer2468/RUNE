@@ -2097,7 +2097,7 @@ document.addEventListener("play", (e) => {
 /* ─── Home ────────────────────────────────────────────────────────────── */
 // Home says once that RUNE has changed, until it's opened or dismissed.
 // Must match the first entry of UPDATES in pages.js.
-const LATEST_UPDATE = { id: "2026-12-19-b", date: "2026-12-19", title: "Spotify songs, game logos, longer videos and an Updates page" };
+const LATEST_UPDATE = { id: "2026-12-19-c", date: "2026-12-19", title: "Fonts, text size and channel editing" };
 const UPDATES_KEY = "rune-updates-seen";
 function updatesSeen() { try { return localStorage.getItem(UPDATES_KEY); } catch { return LATEST_UPDATE.id; } }
 function markUpdatesSeen() { try { localStorage.setItem(UPDATES_KEY, LATEST_UPDATE.id); } catch { /* private window */ } }

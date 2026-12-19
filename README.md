@@ -55,7 +55,7 @@ Only the site files (`index.html`, `app.js`, `communities.js`, `calls.js`, `game
 **Admins** are listed by user id in two places that must match: `adminIds()` in `firestore.rules` and `ADMINS` in `app.js` (plus `ADMIN_UIDS` in `worker/wrangler.toml`, so they can take down files). It's @leo to begin with. An id, not a username, so nobody gets in by claiming a freed name. Admins can do everything moderators can, and on the Moderation page they also have:
 
 - **Team**: add and remove moderators, by username. Each change goes in the log.
-- **Channels**: open new channels (and close ones they opened). The starting channels in `CHANNELS` can't be closed.
+- **Channels**: open new channels (and close ones they opened), and edit any channel's name, description and colour. The starting channels in `CHANNELS` can't be closed; an edit of one is a `channels/{id}` document with its id, and **Reset** deletes that document to put the original back. Edits and resets go in the log.
 - **Filter**: a list of words or phrases that posts and replies may not contain. Whole words only, case ignored. The rules enforce it, so it can't be got round by a script.
 
 Admins can't be suspended, only admins can suspend a moderator, and only admins may use names like "Admin", "Support" or "Official" as a display name. Profiles of admins carry an Admin badge.
@@ -162,6 +162,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - About, help, contact, SHaRDS and legal pages, readable without an account, linked from the footer
 - Sidebar navigation: Home, Explore, Channels, Communities, Clips (once media is set up), Notifications, Messages and Saved, plus your joined channels and communities, Profile and Settings. On phones it's a bottom bar with a slide-in menu
 - Light and dark themes: follows the device by default, or pick one in Settings (remembered per device)
+- **Font and text size** (Settings > Appearance): RUNE, System, Book, Comic, Handwritten, Typewriter or Easy reading (Atkinson Hyperlegible), at four sizes. Only the person who picks one sees it. `theme.js` applies it before the first paint from local storage, and it's kept in a private `prefs/{uid}` document so it follows them to other devices. Web fonts load from Google Fonts only for someone who picked them. The list lives in `theme.js`, `styles.css` (`data-font`) and the `prefs` rules; keep them in step
 - Linkable pages with working Back button (`#/u/<username>`, `#/c/<channel>`, `#/explore`, …)
 - Home feed with **For You** (all recent posts) and **Following** (people you follow + channels you've joined)
 - Writing posts from anywhere (Ctrl + Enter publishes; the words of a draft survive a reload), copying or sharing a link to a post, likes, replies, and deleting your own
@@ -213,7 +214,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 
 Live has a page (`#/live`) that says so plainly, and isn't in the sidebar. Not built: group calls, and search that finds parts of words or misspellings (that needs a search service). Push notifications, link previews, an offline mode and two-step sign-in need a server or a paid Firebase plan.
 
-The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match. Admins can open more from the Moderation page; those live in the `channels` collection.
+The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match. Admins can open more from the Moderation page; those live in the `channels` collection, which also holds admins' edits of the starting channels.
 
 ## Design
 

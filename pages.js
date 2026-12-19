@@ -23,6 +23,13 @@ const uploadsOn = () => /^https:\/\//.test(window.RUNE_CONFIG?.mediaUrl || "");
 // What changed, newest first: [id, date, title, html]. The first entry's id is
 // what the "RUNE was updated" note on Home compares against, so add new ones at the top.
 export const UPDATES = [
+  ["2026-12-19-c", "2026-12-19", "Fonts, text size and channel editing", () => `${list(
+    "<strong>Pick a font.</strong> Settings › Appearance has seven: RUNE's own, your device's, a book face, Comic, Handwritten, Typewriter, and Easy reading (Atkinson Hyperlegible, made to be easier to read).",
+    "<strong>Pick a text size</strong>: small, default, large or largest.",
+    "<strong>They follow you.</strong> Your choice is kept with your account, so it's there on your other devices too. Only you see it.",
+    "<strong>Admins can edit channels</strong>: the name, description and colour of any channel, the starting ones included, and put a starting channel back as it was.",
+    "<strong>Opening a new channel works again.</strong> The form on the Moderation page wasn't being sent."
+  )}`],
   ["2026-12-19-b", "2026-12-19", "Spotify songs, game logos, longer videos and this page", () => `${list(
     uploadsOn()
       ? "<strong>Videos can run to a minute and a half.</strong> Posts and Clips take one video up to 1:30 and 90 MB, as MP4, MOV or WebM."
@@ -198,6 +205,7 @@ export const PAGES = {
         "posts you've saved, which only you can read;",
         "notifications, which only you can read. Naming someone or quoting them sends them one;",
         "people you've blocked or muted, which only you can read;",
+        "the font and text size you picked, which only you can read. It's deleted with your account;",
         "a running count of your recent posts, replies, messages, follows and reports, with a fingerprint of your last few texts. It's used to slow down spam."
       )}`],
       ["messages", "Messages", () => `<p>What you write in a community is stored in Cloud Firestore with your reactions and the time of any edit. In an open community every signed-in member can read it, joined or not. In a private one only its members can, including anyone who joins later. RUNE's moderators can't look inside a private community, but if someone reports a message from it, the report holds its words.</p><p>Direct messages are stored in Cloud Firestore. The security rules let only the two people in a conversation read it; moderators can't. The people who administer RUNE's database can technically reach everything stored in it, messages included. You can't delete a sent message yet.</p>`],
@@ -214,10 +222,10 @@ export const PAGES = {
         "<strong>Spotify's player</strong> only loads when someone presses play on a Spotify song. It's Spotify's own page inside RUNE, and Spotify's terms and cookies apply to it."
       )}`],
       ["reports", "Reports and moderation", () => `<p>A report holds who sent it, who and what it's about, the text concerned, the reason and anything you add. You and RUNE's moderators can read it. The person you report can't.</p><p>When a moderator removes a post or reply, a full copy is kept so that it can be put back. Its author and the moderators can read the copy. Every moderator action is logged with a reason. If an account is suspended, the reason and end date are kept, and its owner can read them.</p>`],
-      ["device", "On your device", () => `<p>RUNE stores a few things in your browser: your theme, whether shortcuts are off, the post you're part way through writing, the time of the last upload clean-up, and Firebase's sign-in details. The <a href="#/cookies">Cookie Policy</a> lists them.</p>`],
+      ["device", "On your device", () => `<p>RUNE stores a few things in your browser: your theme, font and text size, whether shortcuts are off, the post you're part way through writing, the time of the last upload clean-up, and Firebase's sign-in details. The <a href="#/cookies">Cookie Policy</a> lists them.</p>`],
       ["others", "Companies that handle data for us", () => `<table><thead><tr><th>Company</th><th>What for</th></tr></thead><tbody>
         <tr><td>Google (Firebase)</td><td>Sign-in, the database, hosting this website, and sending account emails</td></tr>
-        <tr><td>Google (Fonts)</td><td>Delivering the typefaces; your browser asks Google for them directly</td></tr>
+        <tr><td>Google (Fonts)</td><td>Delivering the typefaces, including the font you pick in Settings; your browser asks Google for them directly</td></tr>
         <tr><td>Cloudflare</td><td>Running the upload service</td></tr>
         <tr><td>Cloudinary</td><td>Storing, converting and delivering photos, clips and files</td></tr>
         <tr><td>Apple</td><td>Song search, covers and 30-second previews for profile songs</td></tr>
@@ -267,12 +275,14 @@ export const PAGES = {
       ["cookies", "Cookies", () => `<p>We don't set cookies for advertising, analytics or anything else. The services that deliver sign-in, fonts and media could set their own when your browser contacts them; their policies cover those. Spotify's player, which loads only when someone presses play on a profile song, may set Spotify's own.</p>${review("Check what Google, Cloudinary and Spotify set in the live site, in each country where RUNE is offered, and whether any of it needs consent.")}`],
       ["storage", "What is stored in your browser", () => `<table><thead><tr><th>Name</th><th>Where</th><th>What it's for</th></tr></thead><tbody>
         <tr><td><code>rune-theme</code></td><td>Local storage</td><td>Remembers light, dark or match device</td></tr>
+        <tr><td><code>rune-font</code>, <code>rune-size</code></td><td>Local storage</td><td>Remember your font and text size, so they show before the page appears</td></tr>
+        <tr><td><code>rune-type-unsaved</code></td><td>Local storage</td><td>Notes that your font or text size couldn't be saved to your account yet, so it's tried again</td></tr>
         <tr><td><code>rune-shortcuts</code></td><td>Local storage</td><td>Remembers that you turned keyboard shortcuts off</td></tr>
         <tr><td><code>rune-draft</code></td><td>Local storage</td><td>The words of a post you haven't published. Publishing or logging out removes it</td></tr>
         <tr><td><code>rune-cleanup-…</code></td><td>Local storage</td><td>When your unused uploads were last tidied, so it happens once a day</td></tr>
         <tr><td><code>firebaseLocalStorageDb</code></td><td>IndexedDB</td><td>Keeps you signed in (Firebase Authentication)</td></tr></tbody></table>
         <p>Firebase may keep other small technical records of its own. None of this is used to follow you around the web.</p>`],
-      ["control", "Clearing it", () => `<p>Logging out removes your sign-in and any unpublished post. Clearing site data in your browser removes everything above. RUNE will still work, but you'll have to log in and choose your theme again.</p>`]
+      ["control", "Clearing it", () => `<p>Logging out removes your sign-in and any unpublished post. Clearing site data in your browser removes everything above. RUNE will still work, but you'll have to log in and choose your theme again. Your font and text size come back when you log in.</p>`]
     ]
   },
   copyright: {
