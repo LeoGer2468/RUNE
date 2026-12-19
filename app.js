@@ -405,7 +405,8 @@ function typeSettingsHTML() {
       ${sizes.map(([id, label]) => `<label><input type="radio" name="size" value="${id}" ${size === id ? "checked" : ""}><span>${label}</span></label>`).join("")}
     </fieldset>`;
 }
-function setType(font, size) {
+// save: also keep it with the account (prefs/{uid}), so it follows them.
+function setType(font, size, save = true) {
   const applied = window.runeApplyType(font, size);
   try {
     localStorage.setItem("rune-font", applied.font);
@@ -413,7 +414,32 @@ function setType(font, size) {
   } catch { /* private window: applies until reload */ }
   $$('input[name="font"]').forEach((i) => (i.checked = i.value === applied.font));
   $$('input[name="size"]').forEach((i) => (i.checked = i.value === applied.size));
+  if (save && me) savePrefs(applied);
   return applied;
+}
+// "rune-type-unsaved" holds the id of an account this device's choice didn't
+// reach yet, so a reload doesn't swap it for the older one there.
+function savePrefs(applied, quiet = false) {
+  const mark = (on) => { try { on ? localStorage.setItem("rune-type-unsaved", me.id) : localStorage.removeItem("rune-type-unsaved"); } catch { /* private window */ } };
+  return fb.setDoc(fb.doc(fb.db, "prefs", me.id), applied).then(() => mark(false), (e) => {
+    console.error(e);
+    mark(true);
+    if (!quiet) toast("Saved on this device. It couldn't be saved to your account.");
+  });
+}
+// On sign-in: the account's choice wins, unless this device has a newer one
+// that couldn't be saved. With none saved yet, the device's own choice (if it
+// isn't the default) becomes the account's.
+async function loadPrefs() {
+  try {
+    let unsaved = false;
+    try { unsaved = localStorage.getItem("rune-type-unsaved") === me.id; } catch { /* private window */ }
+    const d = unsaved ? null : await fb.getDoc(fb.doc(fb.db, "prefs", me.id));
+    if (d?.exists()) setType(d.data().font, d.data().size, false);
+    else if (unsaved || typePref().font !== "rune" || typePref().size !== "default") await savePrefs(typePref(), true);
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 /* ─── Boot ────────────────────────────────────────────────────────────── */
@@ -516,7 +542,7 @@ async function enterApp(user) {
     if (!snap.exists()) throw new Error("profile missing");
     me = { id: user.uid, email: user.email, ...snap.data() };
     profiles.set(me.id, me);
-    [hall, calls] = await Promise.all([import("./communities.js"), import("./calls.js"), loadChannels(), loadFollowing(), loadSafety(), loadSaved()]);
+    [hall, calls] = await Promise.all([import("./communities.js"), import("./calls.js"), loadChannels(), loadPrefs(), loadFollowing(), loadSafety(), loadSaved()]);
     startGlobalListeners();
     hall.start();
     calls.start();
@@ -3148,6 +3174,7 @@ async function deleteAccount(password, say) {
     const last = writeBatch(db);
     last.delete(doc(db, "users", uid));
     last.delete(doc(db, "usernames", me.username));
+    last.delete(doc(db, "prefs", uid));
     Object.keys(LIMITS).forEach((kind) => last.delete(doc(db, "limits", uid, "turns", kind)));
     await last.commit();
     await user.delete();

@@ -306,6 +306,16 @@ service cloud.firestore {
         && logged(request.resource.data.actionId, 'add_mod', id);
       allow delete: if isAdmin();
     }
+    // prefs/{uid}: someone's font and text size, so they follow them between
+    // devices. Private to them. The lists must match theme.js.
+    match /prefs/{id} {
+      allow read, delete: if signedIn() && uid() == id;
+      allow create, update: if signedIn() && uid() == id
+        && request.resource.data.keys().hasOnly(['font', 'size'])
+        && request.resource.data.keys().hasAll(['font', 'size'])
+        && request.resource.data.font in ['rune', 'system', 'book', 'comic', 'hand', 'typewriter', 'easy']
+        && request.resource.data.size in ['small', 'default', 'large', 'largest'];
+    }
     // Channels made by admins, beside the starting ones in channelIds().
     match /channels/{id} {
       allow read: if signedIn();
