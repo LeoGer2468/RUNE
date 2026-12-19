@@ -105,7 +105,7 @@ Owners have to hand a community over, or delete it, before they can leave or clo
 
 ## Photos, clips and files (Cloudinary)
 
-Photos, videos and other files are stored in [Cloudinary](https://cloudinary.com), behind a small Cloudflare Worker in [`worker/`](worker/). The browser sends each file to the Worker, which checks the person's Firebase sign-in (with a confirmed email) and the file's type and size (8 MB photos; 50 MB, 60-second clips; 10 MB for anything else; 300 MB per person), signs the upload and passes it to Cloudinary. Viewers load files straight from Cloudinary's CDN. The API secret only exists in the Worker.
+Photos, videos and other files are stored in [Cloudinary](https://cloudinary.com), behind a small Cloudflare Worker in [`worker/`](worker/). The browser sends each file to the Worker, which checks the person's Firebase sign-in (with a confirmed email) and the file's type and size (8 MB photos; videos up to 90 MB and 1 minute 30 seconds; 10 MB for anything else; 300 MB per person), signs the upload and passes it to Cloudinary. Viewers load files straight from Cloudinary's CDN. The API secret only exists in the Worker.
 
 JPEG, PNG and WebP photos keep their format. MP4 and WebM clips play as uploaded; MOV clips, and MP4s in a format many browsers can't play (HEVC), are shown as a converted MP4. A new clip can take a moment to convert, and the player waits for it.
 
@@ -183,7 +183,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - Long posts (over 600 characters) get a reading layout; if the first line is short it becomes the title
 - **Notifications** when someone likes, quotes or replies to your post, names you or follows you, with an unread count in the sidebar and tab bar. Likes on one post are grouped; undoing a like, reply or follow removes its notification
 - A page for each post (`#/p/<id>`) that notifications link to
-- **Photo posts** (up to 4 photos) and **Clips** (videos up to 60 seconds, 50 MB). The Clips page lists the 30 newest clips and ends there. Opening a clip plays it once; nothing loops, plays by itself in a feed, or plays at the same time as another video. Arrow keys move between clips, and photos open in a full-screen viewer. Deleting a post deletes its files
+- **Photo posts** (up to 4 photos) and **Clips** (videos up to 1 minute 30 seconds, 90 MB). The Clips page lists the 30 newest clips and ends there. Opening a clip plays it once; nothing loops, plays by itself in a feed, or plays at the same time as another video. Arrow keys move between clips, and photos open in a full-screen viewer. Deleting a post deletes its files
 - **DMs**: one-to-one conversations that update live, with unread markers. Settings > Messages picks who can start one with you: everyone, people you follow (the default), friends, or nobody. Friends can always write to each other. People outside that choice, or whom you've restricted, arrive as **message requests**, which you can accept or block; they don't see whether you've read them. You can delete your own messages and report the other person's
 - **Friends** (`#/friends`): one person asks, the other accepts. Friends are separate from following, are shown on profiles, and can message each other and reply to friends-only posts
 - **Restrict**, alongside block and mute: a restricted person's replies to your posts are held where only they and you can see them, until you let one through; their messages become requests; they can't name or quote you in a notification. They aren't told
@@ -196,6 +196,18 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - **Group conversations**: up to 20 people, with a name. Whoever starts one owns it and can remove people. Anyone in it can invite, but only people who would take a message from them, and each person joins by accepting. Leaving hands ownership to someone else; the last one out closes it. Messages from people you've blocked or muted are hidden there
 - **Voice and video calls**, one to one, between people with an accepted conversation (the buttons are at the top of it). Sound and picture go straight between the two browsers (WebRTC); Firestore only carries the setup. There's no relay (TURN) server, so people on some strict office, school or mobile networks can't connect, and the call says so. Unanswered calls stop ringing after 45 seconds
 - **Sounds** for new messages, notifications, friend and follow requests and group invitations, and a ring for calls. They're made in the browser (no sound files) and can be turned off in Settings > Appearance, per device. Nothing plays for a conversation you're looking at
+
+## Updates page
+
+`#/updates` lists what changed, newest first. The entries are `UPDATES` in `pages.js`. When you add one, put it at the top and copy its id, date and title into `LATEST_UPDATE` in `app.js`: Home shows a note about it once, to anyone who joined before that date, until they open the page or dismiss the note.
+
+## Accessibility
+
+- Everything works from a keyboard, with a visible focus ring. The skip link jumps to the page.
+- With the phone menu open, the page behind it is inert, so focus and screen readers stay in the menu; Escape or the shade closes it and puts focus back on the menu button.
+- On touch screens, everything that can be tapped is at least 44 pixels.
+- With reduce motion turned on in the device's settings, RUNE turns off its slides and fades. High-contrast (forced colours) modes keep the outlines of tiles and buttons.
+- Photos can be described when posted, and the description is read out in their place.
 
 ## Not built yet
 
@@ -221,7 +233,7 @@ Everything visual is in `styles.css`, which starts with the tokens (colours for 
 
 RUNE sounds like a person with taste: dry, calm and brief. Plain verbs, sentence case, no exclamation marks.
 
-- Say what happened and what to do next. "That video is over 50 MB. Trim it, or export it smaller."
+- Say what happened and what to do next. "That video is over 90 MB. Trim it, or export it at 1080p or lower."
 - Empty pages can have some character ("Nothing has surfaced here yet"). Buttons and errors stay literal ("Delete post", "Log in").
 - Use the same word for the same thing: post, reply, channel, clip, follow, join.
 - "Community" means one of the places under Communities, and nothing vaguer.
@@ -250,6 +262,8 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - Nobody can ask whether two other people have a conversation, or whether someone else belongs to a private community.
 - Posts, replies, messages and communities must have Firestore's own kind of id, and the app ignores anything else, so no id can carry code into the page.
 - A poll's counts start at zero and change only with a vote, one per person. A friendship needs a request from the other person, deleted in the same write.
-- The site sends a Content-Security-Policy and other security headers (`firebase.json`). If you add a script, font or media host, add it there too. Inline scripts are refused, which is why the theme script is `theme.js`.
+- The site sends a Content-Security-Policy and other security headers (`firebase.json`). If you add a script, font or media host, add it there too. Inline scripts are refused, which is why the theme script is `theme.js`. Other sites are told only `runeonline.web.app`, never which page someone came from (`Referrer-Policy: strict-origin`, and `noreferrer` on links people post), and the browser refuses features RUNE never uses (location, payments, motion sensors, screen capture, USB and the rest). Camera and microphone are for calls only.
+- Profile songs can only point at Apple's servers (covers, Apple Music links, previews), and games only at the list in `extrasOk()`.
+- Once the media Worker is deployed, narrow `https://*.workers.dev` in the policy's `connect-src` to its own address.
 
 **Deploy the rules and the site together** (`firebase deploy --only firestore,hosting`): the new app needs the new rules, and the new rules refuse some writes the old app made.

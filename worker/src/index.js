@@ -19,14 +19,18 @@ const MB = 1024 * 1024;
 const ascii = (b, at, text) => [...text].every((ch, i) => b[at + i] === ch.charCodeAt(0));
 const isFtyp = (b) => ascii(b, 4, "ftyp");
 
+// 90 MB: under Cloudinary's 100 MB for a free-plan video and the 100 MB a
+// free Worker can receive. Must match CLIP_MAX_BYTES in app.js.
+const VIDEO_MAX = 90 * MB;
+
 // What can be uploaded. formats: what Cloudinary may find inside the file.
 const TYPES = {
   "image/jpeg": { kind: "image", formats: "jpg", max: 8 * MB, magic: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
   "image/png": { kind: "image", formats: "png", max: 8 * MB, magic: (b) => b[0] === 0x89 && ascii(b, 1, "PNG") },
   "image/webp": { kind: "image", formats: "webp", max: 8 * MB, magic: (b) => ascii(b, 0, "RIFF") && ascii(b, 8, "WEBP") },
-  "video/mp4": { kind: "video", formats: "mp4,mov", max: 50 * MB, magic: isFtyp },
-  "video/quicktime": { kind: "video", formats: "mov,mp4", max: 50 * MB, magic: isFtyp },
-  "video/webm": { kind: "video", formats: "webm", max: 50 * MB, magic: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
+  "video/mp4": { kind: "video", formats: "mp4,mov", max: VIDEO_MAX, magic: isFtyp },
+  "video/quicktime": { kind: "video", formats: "mov,mp4", max: VIDEO_MAX, magic: isFtyp },
+  "video/webm": { kind: "video", formats: "webm", max: VIDEO_MAX, magic: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
 };
 // Other files, by ending. They're stored and served exactly as they came, so
 // there's nothing here a browser would run. Endings must match FILES in app.js
@@ -40,7 +44,7 @@ const FILES = {
   mp3: isMp3, wav: (b) => ascii(b, 0, "RIFF") && ascii(b, 8, "WAVE"), ogg: (b) => ascii(b, 0, "OggS"), m4a: isFtyp, flac: (b) => ascii(b, 0, "fLaC")
 };
 const FILE_MAX = 10 * MB;
-const MAX_SECONDS = 60.5; // must match CLIP_MAX_SECONDS in app.js
+const MAX_SECONDS = 90.5; // must match CLIP_MAX_SECONDS in app.js
 const MAX_EDGE = 10000;   // must match mediaItem() in firestore.rules
 const ID_RE = /^rune\/([A-Za-z0-9]{1,128})\/[a-f0-9]{32}(?:\.[a-z0-9]{2,4})?$/; // only other files have an ending
 const ABANDONED_MS = 24 * 60 * 60 * 1000; // an upload is published seconds later, so a day is generous

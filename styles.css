@@ -1254,3 +1254,30 @@ button.attach-button { border: 0; background: none; font: inherit; font-size: va
 .game-form input, .game-form select { width: 100%; min-height: 44px; padding: 0 12px; }
 .game-form .outline-button { min-height: 44px; gap: 6px; }
 .game-form [hidden] { display: none; }
+
+/* ─── Touch and motion ────────────────────────────────────────────────── */
+/* On touch screens, everything that can be tapped is at least 44px, the size a fingertip needs. */
+@media (pointer: coarse) {
+  .icon-button, .sidebar-bottom .icon-button, .edit-actions .icon-button { min-width: 44px; min-height: 44px; }
+  .post-action, .post-action.more { min-height: 44px; min-width: 44px; }
+  .post-time, .author-link { position: relative; }
+  .post-time::after, .author-link::after { content: ""; position: absolute; inset: -12px -6px; }
+  .song-results .outline-button, .game-form .outline-button { min-height: 44px; }
+}
+/* Someone who has asked their device for less motion gets none of the slides and fades. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
+}
+/* Windows High Contrast and other forced colours: keep shapes visible where colour alone drew them. */
+@media (forced-colors: active) {
+  .game-tile, .status-line, .song-play, .tab-compose, .primary { border: 1px solid CanvasText; }
+  .song-cover.no-art { border: 1px solid CanvasText; }
+  :focus-visible { outline: 2px solid Highlight; }
+}
+
+/* Updates page and the note on Home */
+.update-date { margin-top: 4px; font-size: var(--t-s); font-weight: 600; color: var(--dim); }
+.updates-note { display: flex; align-items: center; gap: 12px; margin: 0 0 4px; padding: 10px var(--gutter); background: var(--sunken); font-size: var(--t-s); }
+.updates-note a { color: var(--link); font-weight: 600; }
+.updates-note a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.updates-note .icon-button { margin-left: auto; width: 32px; height: 32px; }

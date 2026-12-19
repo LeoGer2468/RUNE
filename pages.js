@@ -17,8 +17,57 @@ const reach = () => (contact()
 const review = (text) => `<aside class="doc-review"><strong>For legal review</strong><p>${text}</p></aside>`;
 const list = (...items) => `<ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul>`;
 
+// Whether photo and video uploads are switched on (config.js mediaUrl).
+const uploadsOn = () => /^https:\/\//.test(window.RUNE_CONFIG?.mediaUrl || "");
+
+// What changed, newest first: [id, date, title, html]. The first entry's id is
+// what the "RUNE was updated" note on Home compares against, so add new ones at the top.
+export const UPDATES = [
+  ["2026-12-19-b", "2026-12-19", "Longer videos, this page, and easier on phones", () => `${list(
+    uploadsOn()
+      ? "<strong>Videos can run to a minute and a half.</strong> Posts and Clips take one video up to 1:30 and 90 MB, as MP4, MOV or WebM."
+      : "<strong>Videos will run to a minute and a half</strong> (up to 90 MB) once photo and video uploads open. Until then, the composer says they're off.",
+    "<strong>This Updates page</strong>, so changes are written down somewhere. Home mentions it once when something new arrives.",
+    "<strong>Bigger targets on touch screens.</strong> Buttons, post times and names are at least 44 pixels to a fingertip.",
+    "<strong>Less motion if you ask for it.</strong> If your device is set to reduce motion, RUNE stops its slides and fades.",
+    "<strong>The phone menu keeps focus.</strong> With the menu open, a keyboard or screen reader stays inside it, and closing it goes back to the menu button.",
+    "<strong>High-contrast modes</strong> keep the outlines of tiles and buttons that colour alone used to draw.",
+    "<strong>Safer links.</strong> Sites you open from RUNE are no longer told which RUNE page you came from, and the browser is told to refuse more features RUNE never uses."
+  )}`],
+  ["2026-12-19-a", "2026-12-19", "Songs and games on profiles", () => `${list(
+    "<strong>On repeat:</strong> up to five songs on your profile, with their covers, an Apple Music link and a 30-second preview that plays only when pressed.",
+    "<strong>In rotation:</strong> up to eight games with the name you use in each, from Roblox and Minecraft to anything else by name, with a button to copy it.",
+    "<strong>Pronouns and a status line</strong> under your name.",
+    "<strong>Older posts are back in the feeds.</strong> Posts written before private accounts had gone missing from Home and Explore."
+  )}<p>All of it is in Settings, under Songs and games.</p>`],
+  ["2026-12-19", "2026-12-19", "Private accounts, group messages, calls and search", () => `${list(
+    "<strong>Private accounts.</strong> Your posts are for approved followers only, and each new follower asks first.",
+    "<strong>Group messages</strong> for up to 20 people, joined by invitation.",
+    "<strong>Voice and video calls</strong> between two people who already have a conversation.",
+    "<strong>Search by words</strong> in Explore finds posts, not only people and tags.",
+    "<strong>Sounds</strong> for messages, notifications and calls, which can be turned off in Settings."
+  )}`],
+  ["2026-12-13-b", "2026-12-13", "Communities", () => `<p>Communities are rooms for talking, run by whoever started them, open to anyone or by invitation. Files can be attached to posts and messages once uploads are switched on.</p>`],
+  ["2026-12-13", "2026-12-13", "A new look", () => `<p>RUNE was redrawn: one continuous feed under a strip of channel-coloured planks, new marks and type, in light and dark.</p>${list(
+    "Edit, pin, quote and save posts.",
+    "Tags, mentions, and drafts that survive a reload.",
+    "Follower lists, a Replies tab, profile colours and photo descriptions.",
+    "Keyboard shortcuts, and deleting your account from Settings.",
+    "Moderation, posting limits, and the help and legal pages."
+  )}`],
+  ["2026-12-05-c", "2026-12-05", "Photos and clips", () => `<p>Posts can hold up to four photos, resized in your browser with location data removed. The Clips page lists the newest videos, and nothing plays until it's pressed.</p>`],
+  ["2026-12-05-b", "2026-12-05", "Messages and notifications", () => `<p>Notifications for likes, replies and follows, pages for single posts, and one-to-one messages with people who follow you.</p>`],
+  ["2026-12-05", "2026-12-05", "RUNE opens", () => `<p>Accounts, posts, channels and replies, then profiles, following and deleting the same day.</p>`]
+];
+const longDate = (d) => new Date(d + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+
 export const PAGES = {
   /* ─── RUNE ──────────────────────────────────────────────────────────── */
+  updates: {
+    title: "Updates", group: "rune",
+    intro: "What has changed on RUNE, newest first.",
+    sections: UPDATES.map(([id, date, title, html]) => [id, title, () => `<p class="update-date"><time datetime="${date}">${longDate(date)}</time></p>${html()}`])
+  },
   about: {
     title: "About RUNE", group: "rune",
     intro: "The web used to be a place you went looking. RUNE is an attempt to go looking again.",
@@ -46,7 +95,7 @@ export const PAGES = {
       ["posting", "Posting", () => `${list(
         "Text: up to 5,000 characters. Past 600, a post gets the reading layout. Make the first line short and it becomes the title.",
         "Photos: up to four, as JPEG, PNG or WebP. They are resized before they leave your device.",
-        "Clips: one video up to 60 seconds and 50 MB, as MP4, MOV or WebM. New clips can take a moment to get ready.",
+        "Videos: one to a post, up to 1 minute 30 seconds and 90 MB, as MP4, MOV or WebM. New clips can take a moment to get ready.",
         "Files: up to four, 10 MB each: documents, spreadsheets, zips and sound files among them. RUNE doesn't scan files for viruses, so only open ones from people you trust.",
         "Tags: put a # in front of a word. Up to five count, and each one leads to a page of posts that share it.",
         "Names: write someone's @username and they're told, unless one of you has blocked the other.",
@@ -245,7 +294,7 @@ export function pageHTML(slug) {
   const isLegal = p.group === "legal";
   const intro = typeof p.intro === "function" ? p.intro() : p.intro;
   const date = new Date(UPDATED + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
-  const siblings = isLegal ? LEGAL : ["about", "help", "contact", "shards"];
+  const siblings = isLegal ? LEGAL : ["about", "updates", "help", "contact", "shards"];
   return `<article class="doc${slug === "shards" ? " doc-shards" : ""}">
     <header class="doc-head">
       ${slug === "shards" ? SHARDS_MARK : ""}
@@ -254,7 +303,7 @@ export function pageHTML(slug) {
       ${isLegal ? `<p class="doc-draft"><strong>Draft, pending legal review.</strong> This page isn't final and hasn't been checked by a lawyer. Last updated <time datetime="${UPDATED}">${date}</time>.</p>` : ""}
     </header>
     <div class="doc-columns">
-      ${p.sections.length > 3 ? `<nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ol>${p.sections.map(([id, title]) => `<li><a href="#/${slug}/${id}">${title}</a></li>`).join("")}</ol></nav>` : ""}
+      ${p.sections.length > 3 && slug !== "updates" ? `<nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ol>${p.sections.map(([id, title]) => `<li><a href="#/${slug}/${id}">${title}</a></li>`).join("")}</ol></nav>` : ""}
       <div class="doc-body">${p.sections.map(([id, title, html]) => `<section id="doc-${id}"><h2 tabindex="-1">${title}</h2>${html()}</section>`).join("")}</div>
     </div>
     <nav class="doc-siblings" aria-label="${isLegal ? "Legal pages" : "More about RUNE"}">${siblings.map((s) => `<a href="#/${s}"${s === slug ? ' aria-current="page"' : ""}>${PAGES[s].title}</a>`).join("")}</nav>

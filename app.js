@@ -51,8 +51,8 @@ const PHOTO_EDGE = 2048;            // longest side after resizing
 const PHOTO_INPUT_MAX = 30 * 1024 * 1024;
 const PHOTO_MAX_BYTES = 8 * 1024 * 1024;  // must match the Worker
 const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
-const CLIP_MAX_BYTES = 50 * 1024 * 1024; // must match the Worker
-const CLIP_MAX_SECONDS = 60;
+const CLIP_MAX_BYTES = 90 * 1024 * 1024; // must match the Worker
+const CLIP_MAX_SECONDS = 90; // must match the Worker
 const CLIP_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
 // Delivery URLs saved with posts: .../<cloud>/<image|video>/upload/[<mp4 version>/]v<n>/rune/<uid>/<id>.<ext>
 const MEDIA_URL_RE = /^(https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/(image|video)\/upload\/)(?:[a-z0-9_,]+\/)?(v\d+\/(rune\/[A-Za-z0-9]{1,128}\/[a-f0-9]{32}))\.(?:jpg|png|webp|mp4|webm)$/;
@@ -245,7 +245,7 @@ function richText(raw) {
       if (url.endsWith(")") && !url.includes("(")) url = url.slice(0, -1).replace(/[.,;:!?]+$/, "");
       at -= m[1].length - url.length;
       const label = url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
-      out += `<a class="in-text" href="${escapeHTML(url)}" target="_blank" rel="noopener nofollow ugc">${escapeHTML(label.length > 48 ? label.slice(0, 47) + "…" : label)}</a>`;
+      out += `<a class="in-text" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer nofollow ugc">${escapeHTML(label.length > 48 ? label.slice(0, 47) + "…" : label)}</a>`;
     } else if (m[2]) out += `<a class="in-text" href="#/u/${m[2].toLowerCase()}">@${m[2]}</a>`;
     else out += `<a class="in-text" href="#/t/${encodeURIComponent(m[3].toLowerCase())}">#${escapeHTML(m[3])}</a>`;
   }
@@ -937,9 +937,10 @@ function currentRoute() {
 }
 
 // Pages anyone can read without an account. Their words are in pages.js.
-const PUBLIC_PAGES = new Set(["about", "help", "contact", "shards", "terms", "privacy", "guidelines", "cookies", "copyright"]);
+const PUBLIC_PAGES = new Set(["about", "updates", "help", "contact", "shards", "terms", "privacy", "guidelines", "cookies", "copyright"]);
 async function docPage(slug, sectionId) {
   const { pageHTML, PAGES } = await import("./pages.js");
+  if (slug === "updates") markUpdatesSeen();
   document.title = `${PAGES[slug].title} on RUNE`;
   return {
     html: pageHTML(slug),
@@ -974,7 +975,7 @@ function footerHTML(inApp) {
   const links = (title, items) => `<nav aria-label="${title}"><h2>${title}</h2>${items.map(([path, label]) => `<a href="#/${path}">${label}</a>`).join("")}</nav>`;
   return `<div class="footer-in">
     <div class="footer-brand"><a href="#/" class="wordmark-link" aria-label="RUNE home"><svg class="wordmark" aria-hidden="true"><use href="#wordmark"/></svg></a><p>An independent place to post, read and wander.</p></div>
-    ${links("Platform", [["about", "About RUNE"], ...(inApp ? [["explore", "Explore"], ["channels", "Channels"], ["communities", "Communities"]] : []), ["help", "Help and support"]])}
+    ${links("Platform", [["about", "About RUNE"], ["updates", "Updates"], ...(inApp ? [["explore", "Explore"], ["channels", "Channels"], ["communities", "Communities"]] : []), ["help", "Help and support"]])}
     ${links("Legal", [["terms", "Terms of Service"], ["privacy", "Privacy Policy"], ["guidelines", "Community Guidelines"], ["cookies", "Cookie Policy"], ["copyright", "Copyright Policy"]])}
     ${links("Organization", [["shards", "About SHaRDS"], ["contact", "Contact"]])}
     <p class="footer-base"><span>© ${new Date().getFullYear()} RUNE</span><a href="#/shards">RUNE is a product of SHaRDS.</a></p>
@@ -1020,17 +1021,24 @@ window.addEventListener("hashchange", () => {
 });
 
 // The mobile menu is the same sidebar, slid in.
-function setMenu(open) {
-  $("#app").classList.toggle("menu-open", open);
+// While it's open, everything behind it is inert, so Tab and a screen reader
+// stay in the menu; closing it puts focus back on the menu button.
+function setMenu(open, refocus = false) {
+  const app = $("#app");
+  const was = app.classList.contains("menu-open");
+  app.classList.toggle("menu-open", open);
   $("#menu-button").setAttribute("aria-expanded", String(open));
+  [...app.children].forEach((el) => { if (el.id !== "sidebar" && el.id !== "scrim") el.inert = open; });
   if (open) $("#sidebar .nav-item").focus();
+  else if (was && refocus) $("#menu-button").focus({ preventScroll: true });
 }
+matchMedia("(min-width: 761px)").addEventListener("change", (e) => e.matches && setMenu(false));
 function closeOverlays() {
   setMenu(false);
   $$("dialog[open]").forEach((d) => !d.querySelector(".busy") && d.close());
 }
 $("#menu-button").addEventListener("click", () => setMenu(true));
-$("#scrim").addEventListener("click", () => setMenu(false));
+$("#scrim").addEventListener("click", () => setMenu(false, true));
 $("#skip-link").addEventListener("click", (e) => { e.preventDefault(); $("#page-content").focus(); });
 $("#theme-toggle").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
 
@@ -1174,7 +1182,7 @@ async function renderPage(restoreTo = 0) {
   renderRail(section);
   const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", communities: "Communities", join: "An invitation", dms: "Messages", friends: "Friends", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
   const channelName = section === "c" && channels.find((c) => c.id === arg)?.name;
-  document.title = `${section === "u" && arg ? "@" + arg : section === "t" && arg ? "#" + arg : channelName || titles[section] || "Nothing here"} on RUNE`;
+  if (!PUBLIC_PAGES.has(section)) document.title = `${section === "u" && arg ? "@" + arg : section === "t" && arg ? "#" + arg : channelName || titles[section] || "Nothing here"} on RUNE`; // docPage names its own
   $("#layout").classList.toggle("thread", !!(section === "dms" ? arg : section === "communities" && sub));
   $("#layout").dataset.section = PUBLIC_PAGES.has(section) ? "doc" : section;
   $("#layout").classList.toggle("wide", section === "dms" || (section === "communities" && !!arg) || (section === "clips" && !!arg && !!mediaBase));
@@ -1698,10 +1706,12 @@ async function resizePhoto(file) {
   return { blob, type: blob.type, kind: "image", w, h, url: URL.createObjectURL(blob) };
 }
 
+const runTime = (sec) => `${Math.floor(Math.round(sec) / 60)}:${String(Math.round(sec) % 60).padStart(2, "0")}`;
+
 // Checks a video's length and that this browser can play it.
 function readVideo(file) {
   if (!CLIP_TYPES.includes(file.type)) return Promise.reject(new Error("Clips need to be MP4, MOV or WebM."));
-  if (file.size > CLIP_MAX_BYTES) return Promise.reject(new Error("That video is over 50 MB. Trim it, or export it smaller."));
+  if (file.size > CLIP_MAX_BYTES) return Promise.reject(new Error("That video is over 90 MB. Trim it, or export it at 1080p or lower."));
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const v = document.createElement("video");
@@ -1721,7 +1731,7 @@ function readVideo(file) {
       }
       if (v.duration > CLIP_MAX_SECONDS + 0.5) {
         URL.revokeObjectURL(url);
-        return reject(new Error(`Clips stop at ${CLIP_MAX_SECONDS} seconds. This one runs to ${Math.round(v.duration)}.`));
+        return reject(new Error(`Videos can run to 1 minute 30 seconds. This one is ${runTime(v.duration)}. Trim it and try again.`));
       }
       resolve({ blob: file, type: file.type, kind: "video", w: v.videoWidth, h: v.videoHeight, url });
     };
@@ -2022,6 +2032,21 @@ document.addEventListener("play", (e) => {
 }, true);
 
 /* ─── Home ────────────────────────────────────────────────────────────── */
+// Home says once that RUNE has changed, until it's opened or dismissed.
+// Must match the first entry of UPDATES in pages.js.
+const LATEST_UPDATE = { id: "2026-12-19-b", date: "2026-12-19", title: "Longer videos, an Updates page, and easier on phones" };
+const UPDATES_KEY = "rune-updates-seen";
+function updatesSeen() { try { return localStorage.getItem(UPDATES_KEY); } catch { return LATEST_UPDATE.id; } }
+function markUpdatesSeen() { try { localStorage.setItem(UPDATES_KEY, LATEST_UPDATE.id); } catch { /* private window */ } }
+function updatesNoteHTML() {
+  const seen = updatesSeen();
+  if (seen === LATEST_UPDATE.id) return "";
+  // Someone who joined after it has nothing to catch up on.
+  if (!seen && me.createdAt?.toDate?.() > new Date(LATEST_UPDATE.date + "T00:00:00")) { markUpdatesSeen(); return ""; }
+  return `<aside class="updates-note" aria-label="RUNE was updated">${icon("bell")}<span>RUNE was updated: ${escapeHTML(LATEST_UPDATE.title.toLowerCase().replace(/^./, (c) => c))}. <a href="#/updates" data-updates-seen>See what changed</a></span>
+    <button class="icon-button" data-updates-seen data-dismiss aria-label="Dismiss" title="Dismiss">${icon("close")}</button></aside>`;
+}
+
 async function renderHome() {
   const isFollowing = feedMode === "following";
   let posts = [];
@@ -2045,6 +2070,7 @@ async function renderHome() {
     <button class="feed-tab ${isFollowing ? "active" : ""}" data-feed="following" role="tab" aria-selected="${isFollowing}">Following</button>
   </div>
   <button class="new-posts" id="new-posts" data-refresh hidden></button>
+  ${updatesNoteHTML()}
   ${composePrompt("Put something into words")}
   ${!isFollowing && nothingFollowed ? startHereHTML() : ""}
   ${isFollowing && nothingFollowed
@@ -2450,7 +2476,7 @@ async function renderProfile(username) {
     body = postList(posts, self ? "Your page is blank" : "Nothing posted yet", self ? "Whatever you publish is kept here." : `@${escapeHTML(person.username)} is still finding the words.`);
   }
 
-  const website = person.website ? `<a class="profile-fact" href="${escapeHTML(person.website)}" target="_blank" rel="noopener nofollow ugc">${icon("link")}${escapeHTML(person.website.replace(/^https?:\/\//, "").replace(/\/$/, ""))}</a>` : "";
+  const website = person.website ? `<a class="profile-fact" href="${escapeHTML(person.website)}" target="_blank" rel="noopener noreferrer nofollow ugc">${icon("link")}${escapeHTML(person.website.replace(/^https?:\/\//, "").replace(/\/$/, ""))}</a>` : "";
   return `<header class="profile-header">
     <div class="profile-cover dye-${personDye(person)}" aria-hidden="true">${mark(joinedHere[0]?.id)}</div>
     ${avatar(person, "xl")}
@@ -2512,7 +2538,7 @@ function extrasHTML(person) {
     ${songs.length ? `<section class="extras-block"><h2 class="extras-title">${icon("sound")}On repeat</h2>
       <ol class="song-list">${songs.map((x, i) => `<li class="song">
         <span class="song-art">${songCover(x, 300)}${PREVIEW_RE.test(x.preview || "") ? `<button class="song-play" data-preview="${i}" data-owner="${escapeHTML(person.id)}" aria-label="Play a preview of ${escapeHTML(x.title)}" title="30-second preview">${icon("play")}</button>` : ""}</span>
-        <span class="song-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small>${SONG_LINK_RE.test(x.link || "") ? `<a class="text-button" href="${escapeHTML(x.link)}" target="_blank" rel="noopener nofollow">Apple Music</a>` : ""}</span>
+        <span class="song-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small>${SONG_LINK_RE.test(x.link || "") ? `<a class="text-button" href="${escapeHTML(x.link)}" target="_blank" rel="noopener noreferrer nofollow">Apple Music</a>` : ""}</span>
       </li>`).join("")}</ol></section>` : ""}
     ${games.length ? `<section class="extras-block"><h2 class="extras-title">${icon("game")}In rotation</h2>
       <ul class="game-list">${games.map((g) => `<li class="game">${gameTile(g)}
@@ -3039,7 +3065,7 @@ async function renderClips(clipId) {
   clipOrder = (clips || []).map((p) => p.id);
   const head = pageHead("Clips", "A minute at most. They play once, then stop.", `<button class="primary" data-compose-clip>Post a clip</button>`);
   if (clips === null) return head + empty("The clips didn't load", "Check your connection, then reload.");
-  if (!clips.length) return head + empty("No clips yet", "The first one could be yours: a video up to a minute long.", "movies");
+  if (!clips.length) return head + empty("No clips yet", "The first one could be yours: a video up to a minute and a half long.", "movies");
   const end = clips.length === CLIPS_LIMIT
     ? `The ${CLIPS_LIMIT} newest. Older ones live in their channels and on profiles.`
     : "That's every clip there is.";
@@ -3083,7 +3109,7 @@ async function renderClip(id) {
 }
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") setMenu(false);
+  if (e.key === "Escape") setMenu(false, true);
   if (e.target.closest?.("input, textarea, select, video, dialog")) return;
   const name = { ArrowLeft: "prev", ArrowRight: "next" }[e.key];
   if (name) $(`[data-clip-step="${name}"]`)?.click();
@@ -3732,6 +3758,7 @@ page.addEventListener("click", (e) => {
     if (!box.hidden) box.querySelector("input").focus();
   }
   else if (d.friend) friendAction(t);
+  else if ("updatesSeen" in d) { markUpdatesSeen(); if ("dismiss" in d) t.closest(".updates-note")?.remove(); return; }
   else if (d.extra) extraAction(t);
   else if (d.addSong) addSong(t);
   else if (d.preview) playPreview(t);
