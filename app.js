@@ -185,6 +185,8 @@ const ICONS = {
   micoff: "M12 2l3 2v8l-3 2-3-2V4zM5 10l2 5 5 3 5-3 2-5M12 18v4M3 3l18 18",
   videooff: "M2 6l12 1v10l-12 1zM14 10l8-4v12l-8-4M3 2l18 20",
   sound: "M11 4v16l-7-5V9zM15 8l2 4-2 4M18 5l3 7-3 7",
+  copy: "M9 3l11 2-2 12-11-2zM5 8l-1.5 11 11 2",
+  game: "M12 3l9 9-9 9-9-9zM9.5 9.5l5 5M14.5 9.5l-5 5",
   shield: "M12 2.5L20 6v8l-8 7.5L4 14V6z",
   logout: "M10 3L4 6v12l6 3M11 7l5 5-5 5M16.5 7l5 5-5 5"
 };
@@ -2454,7 +2456,8 @@ async function renderProfile(username) {
     ${avatar(person, "xl")}
     <div class="profile-info">
       <h1>${escapeHTML(person.displayName)}${person.private ? `<span class="lock-mark" title="Private account">${icon("lock")}<span class="visually-hidden"> (private account)</span></span>` : ""}${ADMINS.includes(person.id) ? `<span class="staff-badge" title="Runs RUNE">${icon("shield")}Admin</span>` : ""}</h1>
-      <p class="handle">@${escapeHTML(person.username)}</p>
+      <p class="handle">@${escapeHTML(person.username)}${person.pronouns ? `<span class="pronouns">${escapeHTML(person.pronouns)}</span>` : ""}</p>
+      ${person.status ? `<p class="status-line">${escapeHTML(person.status)}</p>` : ""}
       ${person.bio ? `<p class="bio">${richText(person.bio)}</p>` : self ? `<p class="bio muted">Nothing about you yet. <a class="text-button" href="#/settings">Add a line</a></p>` : ""}
       <div class="profile-facts">
         ${website}
@@ -2467,11 +2470,194 @@ async function renderProfile(username) {
       : `${canMessage ? `<a class="outline-button" href="#/dms/${encodeURIComponent(person.username)}">Message</a>` : ""}${isBlocked ? "" : friendButton(person) + followButton(person)}<button class="outline-button square" data-menu="person/${person.id}" aria-haspopup="menu" aria-label="More for @${escapeHTML(person.username)}" title="More">${icon("more")}</button>`}</div>
   </header>
   ${muted.has(person.id) && !isBlocked ? `<p class="muted-line">You've muted @${escapeHTML(person.username)}. <button class="text-button" data-safety="unmute/${person.id}">Unmute</button></p>` : ""}
+  ${isBlocked ? "" : extrasHTML(person)}
   ${restricted.has(person.id) && !isBlocked ? `<p class="muted-line">You've restricted @${escapeHTML(person.username)}. <button class="text-button" data-safety="unrestrict/${person.id}">Unrestrict</button></p>` : ""}
   <div class="feed-tabs profile-tabs" role="tablist"${isBlocked ? " hidden" : ""}>
     ${[["posts", "Posts"], ["replies", "Replies"], ...(mediaBase ? [["media", "Photos and clips"]] : []), ["channels", "Channels"]].map(([k, label]) => `<button class="feed-tab ${profileTab === k ? "active" : ""}" data-profile-tab="${k}" role="tab" aria-selected="${profileTab === k}">${label}</button>`).join("")}
   </div>
   ${body}`;
+}
+
+/* ─── Profile extras: songs and games ─────────────────────────────────── */
+// Must match extrasOk() in firestore.rules.
+const SONGS_MAX = 5, GAMES_MAX = 8;
+// [name, what the name in it is called, dye]. No logos: they're other companies' marks.
+const GAMES = {
+  roblox: ["Roblox", "Username", "madder"], minecraft: ["Minecraft", "Username", "moss"], fortnite: ["Fortnite", "Epic display name", "woad"],
+  valorant: ["Valorant", "Riot ID", "madder"], league: ["League of Legends", "Riot ID", "ochre"], cs2: ["Counter-Strike 2", "Steam name", "walnut"],
+  apex: ["Apex Legends", "Username", "madder"], overwatch: ["Overwatch 2", "BattleTag", "ochre"], rocketleague: ["Rocket League", "Username", "woad"],
+  genshin: ["Genshin Impact", "UID", "orchil"], steam: ["Steam", "Profile name", "iron"], xbox: ["Xbox", "Gamertag", "moss"],
+  playstation: ["PlayStation", "PSN ID", "woad"], switch: ["Nintendo Switch", "Friend code", "madder"], epic: ["Epic Games", "Display name", "iron"],
+  other: ["Something else", "Name in the game", "weld"]
+};
+const songsOf = (p) => (Array.isArray(p.songs) ? p.songs.filter((x) => x && x.title && x.artist).slice(0, SONGS_MAX) : []);
+const gamesOf = (p) => (Array.isArray(p.games) ? p.games.filter((x) => x && Object.hasOwn(GAMES, x.game) && x.handle).slice(0, GAMES_MAX) : []);
+const ART_RE = /^https:\/\/is\d{1,2}-ssl\.mzstatic\.com\/image\/thumb\/[A-Za-z0-9/._~%-]{10,400}$/;
+const SONG_LINK_RE = /^https:\/\/music\.apple\.com\/[A-Za-z0-9/._~%?=&-]{5,400}$/;
+const PREVIEW_RE = /^https:\/\/audio-ssl\.itunes\.apple\.com\/[A-Za-z0-9/._~%-]{10,400}$/;
+// Apple's covers come in any size: ask for the one that's needed.
+const artAt = (url, px) => (ART_RE.test(url || "") ? url.replace(/\/\d+x\d+bb\.(jpg|png|webp)$/, `/${px}x${px}bb.jpg`) : "");
+const gameName = (g) => (g.game === "other" ? g.name : GAMES[g.game][0]);
+const gameTile = (g) => `<span class="game-tile dye-${GAMES[g.game][2]}" aria-hidden="true">${escapeHTML([...gameName(g)].filter((c) => /[\p{L}\p{N}]/u.test(c)).slice(0, 2).join("").toUpperCase() || "?")}</span>`;
+function songCover(x, px, cls = "song-cover") {
+  const art = artAt(x.art, px);
+  return art ? `<img class="${cls}" src="${escapeHTML(art)}" alt="" loading="lazy" decoding="async" width="${px}" height="${px}">` : `<span class="${cls} no-art" aria-hidden="true">${icon("sound")}</span>`;
+}
+
+// On a profile: songs on repeat, and games in rotation.
+function extrasHTML(person) {
+  const songs = songsOf(person), games = gamesOf(person);
+  if (!songs.length && !games.length) return "";
+  return `<div class="profile-extras">
+    ${songs.length ? `<section class="extras-block"><h2 class="extras-title">${icon("sound")}On repeat</h2>
+      <ol class="song-list">${songs.map((x, i) => `<li class="song">
+        <span class="song-art">${songCover(x, 300)}${PREVIEW_RE.test(x.preview || "") ? `<button class="song-play" data-preview="${i}" data-owner="${escapeHTML(person.id)}" aria-label="Play a preview of ${escapeHTML(x.title)}" title="30-second preview">${icon("play")}</button>` : ""}</span>
+        <span class="song-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small>${SONG_LINK_RE.test(x.link || "") ? `<a class="text-button" href="${escapeHTML(x.link)}" target="_blank" rel="noopener nofollow">Apple Music</a>` : ""}</span>
+      </li>`).join("")}</ol></section>` : ""}
+    ${games.length ? `<section class="extras-block"><h2 class="extras-title">${icon("game")}In rotation</h2>
+      <ul class="game-list">${games.map((g) => `<li class="game">${gameTile(g)}
+        <span class="game-text"><strong>${escapeHTML(gameName(g))}</strong><small>${escapeHTML(GAMES[g.game][1])}: <span class="game-handle">${escapeHTML(g.handle)}</span></small></span>
+        <button class="icon-button" data-copy-handle="${escapeHTML(g.handle)}" aria-label="Copy ${escapeHTML(g.handle)}" title="Copy">${icon("copy")}</button></li>`).join("")}</ul></section>` : ""}
+  </div>`;
+}
+
+// One preview at a time, and only when asked: it plays its 30 seconds and stops.
+let previewAudio = null, previewBtn = null;
+function playPreview(btn) {
+  const person = profiles.get(btn.dataset.owner);
+  const song = person && songsOf(person)[Number(btn.dataset.preview)];
+  if (!song || !PREVIEW_RE.test(song.preview || "")) return;
+  const same = previewBtn === btn;
+  stopPreview();
+  if (same) return;
+  previewAudio = new Audio(song.preview);
+  previewBtn = btn;
+  btn.classList.add("playing");
+  btn.innerHTML = icon("close");
+  btn.setAttribute("aria-label", `Stop the preview of ${song.title}`);
+  previewAudio.addEventListener("ended", stopPreview);
+  previewAudio.play().catch(() => { stopPreview(); toast("The preview didn't play."); });
+}
+function stopPreview() {
+  previewAudio?.pause();
+  previewAudio = null;
+  if (previewBtn) {
+    previewBtn.classList.remove("playing");
+    previewBtn.innerHTML = icon("play");
+    previewBtn.setAttribute("aria-label", "Play a preview");
+  }
+  previewBtn = null;
+}
+window.addEventListener("hashchange", stopPreview);
+// A cover Apple has since taken down shows the plain tile instead of a broken image.
+document.addEventListener("error", (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains("song-cover")) return;
+  const tile = document.createElement("span");
+  tile.className = img.className + " no-art";
+  tile.setAttribute("aria-hidden", "true");
+  tile.innerHTML = icon("sound");
+  img.replaceWith(tile);
+}, true);
+
+// In Settings: changes here save straight away.
+function extrasEditorHTML() {
+  const songs = songsOf(me), games = gamesOf(me);
+  const move = (kind, i, n) => `${i > 0 ? `<button type="button" class="icon-button" data-extra="${kind}/up/${i}" aria-label="Move up" title="Move up">${icon("prev")}</button>` : `<span class="icon-button off" aria-hidden="true">${icon("prev")}</span>`}${i < n - 1 ? `<button type="button" class="icon-button" data-extra="${kind}/down/${i}" aria-label="Move down" title="Move down">${icon("next")}</button>` : `<span class="icon-button off" aria-hidden="true">${icon("next")}</span>`}<button type="button" class="icon-button" data-extra="${kind}/remove/${i}" aria-label="Remove" title="Remove">${icon("close")}</button>`;
+  return `<h2>Songs and games</h2>
+    <p class="muted">Shown on your profile. Changes here save as you make them.</p>
+    <h3>On repeat <span class="muted">${songs.length}/${SONGS_MAX}</span></h3>
+    ${songs.length ? `<ol class="edit-list">${songs.map((x, i) => `<li>${songCover(x, 96, "song-cover small")}<span class="edit-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small></span><span class="edit-actions">${move("song", i, songs.length)}</span></li>`).join("")}</ol>` : `<p class="field-hint">No songs yet.</p>`}
+    ${songs.length < SONGS_MAX ? `<label for="song-search">Find a song</label>
+    <div class="search-field">${icon("search")}<input id="song-search" type="search" autocomplete="off" placeholder="A title, an artist, or both" aria-describedby="song-search-hint"></div>
+    <p class="field-hint" id="song-search-hint">Searches Apple's music catalogue, which is where the covers come from. What you type is sent to Apple.</p>
+    <ul class="song-results" id="song-results" aria-live="polite"></ul>` : ""}
+    <h3>In rotation <span class="muted">${games.length}/${GAMES_MAX}</span></h3>
+    ${games.length ? `<ol class="edit-list">${games.map((g, i) => `<li>${gameTile(g)}<span class="edit-text"><strong>${escapeHTML(gameName(g))}</strong><small>${escapeHTML(g.handle)}</small></span><span class="edit-actions">${move("game", i, games.length)}</span></li>`).join("")}</ol>` : `<p class="field-hint">No games yet.</p>`}
+    ${games.length < GAMES_MAX ? `<form id="game-form" class="game-form">
+      <span><label for="game-pick">Game</label><select id="game-pick" name="game">${Object.entries(GAMES).map(([id, [name]]) => `<option value="${id}">${escapeHTML(name)}</option>`).join("")}</select></span>
+      <span id="game-name-field" hidden><label for="game-name">Which game</label><input id="game-name" name="name" maxlength="40"></span>
+      <span><label for="game-handle" id="game-handle-label">${GAMES.roblox[1]}</label><input id="game-handle" name="handle" maxlength="40" required autocomplete="off"></span>
+      <button class="outline-button" type="submit">${icon("plus")}Add</button>
+    </form>` : ""}`;
+}
+
+async function saveExtras(change, done) {
+  if (suspension) return toast("A suspended account can't change its profile.");
+  try {
+    await fb.updateDoc(fb.doc(fb.db, "users", me.id), change);
+    Object.assign(me, change);
+    profiles.set(me.id, me);
+    const box = $("#extras-editor");
+    if (box) {
+      box.innerHTML = extrasEditorHTML();
+      done?.(box);
+    }
+  } catch (e) {
+    fail(e, "That didn't save. Try again.");
+  }
+}
+function extraAction(btn) {
+  const [kind, action, at] = btn.dataset.extra.split("/");
+  const i = Number(at);
+  const field = kind === "song" ? "songs" : "games";
+  const list = [...(kind === "song" ? songsOf(me) : gamesOf(me))];
+  if (action === "remove") list.splice(i, 1);
+  else {
+    const j = action === "up" ? i - 1 : i + 1;
+    if (j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  btn.disabled = true;
+  saveExtras({ [field]: list }, (box) => box.querySelector(`[data-extra="${kind}/${action}/${action === "up" ? i - 1 : action === "down" ? i + 1 : i}"]`)?.focus());
+}
+
+let songResults = [], songSearchTimer = 0, songSearchToken = 0;
+function searchSongs(q) {
+  clearTimeout(songSearchTimer);
+  const box = $("#song-results");
+  if (!box) return;
+  if (q.trim().length < 2) { box.innerHTML = ""; return; }
+  songSearchTimer = setTimeout(async () => {
+    const token = ++songSearchToken;
+    box.innerHTML = `<li class="muted">Looking…</li>`;
+    try {
+      const res = await fetch(`https://itunes.apple.com/search?${new URLSearchParams({ term: q.trim(), media: "music", entity: "song", limit: "8" })}`);
+      const data = await res.json();
+      if (token !== songSearchToken) return;
+      songResults = (data.results || []).filter((r) => r.trackName && r.artistName).map((r) => ({
+        title: String(r.trackName).slice(0, 120), artist: String(r.artistName).slice(0, 120),
+        art: ART_RE.test(r.artworkUrl100 || "") ? r.artworkUrl100 : "",
+        link: SONG_LINK_RE.test(r.trackViewUrl || "") ? r.trackViewUrl : "",
+        preview: PREVIEW_RE.test(r.previewUrl || "") ? r.previewUrl : ""
+      }));
+      box.innerHTML = songResults.length ? songResults.map((x, i) => `<li>${songCover(x, 96, "song-cover small")}<span class="edit-text"><strong>${escapeHTML(x.title)}</strong><small>${escapeHTML(x.artist)}</small></span><button type="button" class="outline-button" data-add-song="${i}">Add</button></li>`).join("")
+        : `<li class="muted">Nothing by that name. Try fewer words.</li>`;
+    } catch (e) {
+      console.error(e);
+      if (token === songSearchToken) box.innerHTML = `<li class="muted">The search didn't work. Check your connection and try again.</li>`;
+    }
+  }, 350);
+}
+function addSong(btn) {
+  const song = songResults[Number(btn.dataset.addSong)];
+  const songs = songsOf(me);
+  if (!song) return;
+  if (songs.length >= SONGS_MAX) return toast(`${SONGS_MAX} songs is the most.`);
+  if (songs.some((x) => x.title === song.title && x.artist === song.artist)) return toast("That one's already there.");
+  btn.disabled = true;
+  saveExtras({ songs: [...songs, song] }, (box) => { box.querySelector("#song-search")?.focus(); toast(`Added ${song.title}`); });
+}
+function addGame(form) {
+  const game = form.elements.game.value;
+  const handle = form.elements.handle.value.trim();
+  const name = game === "other" ? form.elements.name.value.trim() : "";
+  if (!Object.hasOwn(GAMES, game)) return;
+  if (game === "other" && !name) return form.elements.name.focus();
+  if (!handle) return form.elements.handle.focus();
+  const games = gamesOf(me);
+  if (games.length >= GAMES_MAX) return toast(`${GAMES_MAX} games is the most.`);
+  saveExtras({ games: [...games, { game, name, handle }] }, (box) => { box.querySelector("#game-pick")?.focus(); toast(`Added ${game === "other" ? name : GAMES[game][0]}`); });
 }
 
 /* ─── Settings ────────────────────────────────────────────────────────── */
@@ -2517,13 +2703,20 @@ async function renderSettings() {
       <input id="edit-name" maxlength="40" value="${escapeHTML(me.displayName)}" required>
       <label for="edit-bio">Bio <span class="field-count" id="bio-count">${(me.bio || "").length}/280</span></label>
       <textarea id="edit-bio" maxlength="280" rows="3" placeholder="A line or two is plenty">${escapeHTML(me.bio || "")}</textarea>
-      <label for="edit-website">Website</label>
-      <input id="edit-website" maxlength="200" inputmode="url" placeholder="yoursite.com" value="${escapeHTML(me.website || "")}">
+      <div class="field-pair">
+        <span><label for="edit-pronouns">Pronouns <span class="muted">(optional)</span></label>
+        <input id="edit-pronouns" maxlength="30" placeholder="they/them" value="${escapeHTML(me.pronouns || "")}"></span>
+        <span><label for="edit-website">Website</label>
+        <input id="edit-website" maxlength="200" inputmode="url" placeholder="yoursite.com" value="${escapeHTML(me.website || "")}"></span>
+      </div>
+      <label for="edit-status">Status <span class="field-count" id="status-count">${(me.status || "").length}/80</span></label>
+      <input id="edit-status" maxlength="80" placeholder="What you're up to, in a line" value="${escapeHTML(me.status || "")}">
       <fieldset class="dye-pick"><legend>Your colour</legend>${DYES.map((d) => `<label class="dye-${d}" title="${d[0].toUpperCase() + d.slice(1)}"><input type="radio" name="dye" value="${d}" ${personDye(me) === d ? "checked" : ""}><span class="visually-hidden">${d}</span></label>`).join("")}</fieldset>
       <p class="error" id="profile-error" role="alert"></p>
       <button class="primary" type="submit">Save profile</button>
     </form>
   </section>
+  <section class="settings-section" id="extras-editor">${extrasEditorHTML()}</section>
   <section class="settings-section">
     <h2>Account</h2>
     ${suspension ? `<div class="suspended-box"><p><strong>Your account is suspended${suspension.until ? ` until ${toDate(suspension.until).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" })}` : ""}.</strong></p><p>Reason given: ${escapeHTML(suspension.reason)}</p><p>You can read, but not post, reply, message, like or follow.</p>
@@ -2611,7 +2804,10 @@ async function saveProfile(form) {
   if (bio.length > 280) return err("Your bio has room for 280 characters.");
   if (website === null) return err("That web address doesn't look right.");
 
-  const update = { displayName, bio, website, dye: form.elements.dye.value };
+  const pronouns = $("#edit-pronouns").value.trim();
+  const status = $("#edit-status").value.trim();
+  if (status) { try { checkFilter(status); } catch (e) { return err(e.message); } }
+  const update = { displayName, bio, website, dye: form.elements.dye.value, pronouns, status };
   if (pendingAvatar !== undefined) update.avatar = pendingAvatar;
   if (suspension) return err("A suspended account can't change its profile.");
   const btn = form.querySelector("[type=submit]");
@@ -3536,6 +3732,10 @@ page.addEventListener("click", (e) => {
     if (!box.hidden) box.querySelector("input").focus();
   }
   else if (d.friend) friendAction(t);
+  else if (d.extra) extraAction(t);
+  else if (d.addSong) addSong(t);
+  else if (d.preview) playPreview(t);
+  else if (d.copyHandle) navigator.clipboard.writeText(d.copyHandle).then(() => toast(`Copied ${d.copyHandle}`), () => toast("Couldn't copy it."));
   else if (d.followAnswer) { t.disabled = true; answerFollow(...d.followAnswer.split("/")); }
   else if (d.privacyAll) setPostsPrivacy(t, d.privacyAll === "private");
   else if (d.dmRequest) answerRequest(t);
@@ -3612,6 +3812,12 @@ page.addEventListener("change", async (e) => {
     return;
   }
   if (e.target.id === "private-toggle") return setPrivate(e.target);
+  if (e.target.id === "game-pick") {
+    const other = e.target.value === "other";
+    $("#game-name-field").hidden = !other;
+    $("#game-handle-label").textContent = GAMES[e.target.value]?.[1] || "Name in the game";
+    return;
+  }
   if (e.target.id === "dm-setting") {
     const value = e.target.value, was = me.dms || "following";
     try {
@@ -3663,6 +3869,7 @@ page.addEventListener("submit", async (e) => {
     return pendingSearch ? go("/explore") : undefined;
   }
   if (f.id === "profile-form") return saveProfile(f);
+  if (f.id === "game-form") return addGame(f);
   const admin = { "admin-add-mod": addModerator, "admin-add-channel": addChannel, "admin-filter": saveFilter }[f.id];
   if (admin) {
     btn.disabled = true;
@@ -3790,6 +3997,8 @@ let searchTimer;
 page.addEventListener("input", (e) => {
   const t = e.target;
   if (t.dataset.alt) { pendingMedia[Number(t.dataset.alt)].alt = t.value; return; }
+  if (t.id === "song-search") return searchSongs(t.value);
+  if (t.id === "edit-status") { $("#status-count").textContent = `${t.value.length}/80`; return; }
   if (t.id === "post-text") {
     if (!("clipsOnly" in $("#composer").dataset)) keepDraft();
     t.style.height = "auto";
@@ -4196,7 +4405,7 @@ async function upkeep(everyone = false, say = () => {}) {
   const pages = async function* (base) {
     let after = null;
     for (;;) {
-      const snap = await getDocs(query(base, ...(everyone ? [] : [where("authorId", "==", me.id)]), orderBy("createdAt"), ...(after ? [startAfter(after)] : []), limit(300)));
+      const snap = await getDocs(query(base, ...(everyone ? [] : [where("authorId", "==", me.id)]), orderBy("createdAt"), ...(after ? [startAfter(after)] : []), limit(100)));
       if (!snap.docs.length) return;
       yield snap.docs;
       after = snap.docs.at(-1);
@@ -4229,10 +4438,15 @@ async function upkeep(everyone = false, say = () => {}) {
   }
   return done;
 }
+// Admins do everyone's, so older posts come back without anyone remembering the Upkeep tab.
 function upkeepMine() {
-  const key = `rune-upkeep-1-${me.id}`;
+  const key = `rune-upkeep-2-${me.id}`;
   try { if (localStorage.getItem(key)) return; } catch { return; }
-  upkeep().then(() => { try { localStorage.setItem(key, "1"); } catch { /* private window */ } }, console.error);
+  upkeep(isAdmin).then((n) => {
+    try { localStorage.setItem(key, "1"); } catch { /* private window */ }
+    if (n && isAdmin) toast(`Older posts are back in the feeds: ${plural(n, "post and reply", "posts and replies")} brought up to date.`);
+    if (n && ["home", "explore"].includes(currentRoute().section)) renderPage(window.scrollY);
+  }, console.error);
 }
 
 // People asking to follow me, with Approve and Decline. Shown in Settings and
@@ -4294,9 +4508,9 @@ async function setPostsPrivacy(btn, value) {
   try {
     const mine = await getDocs(query(collection(db, "posts"), where("authorId", "==", me.id)));
     const changing = mine.docs.filter((d) => d.data().private !== value);
-    for (let i = 0; i < changing.length; i += 400) {
+    for (let i = 0; i < changing.length; i += 100) {
       const batch = writeBatch(db);
-      changing.slice(i, i + 400).forEach((d) => batch.update(d.ref, { private: value }));
+      changing.slice(i, i + 100).forEach((d) => batch.update(d.ref, { private: value }));
       await batch.commit();
     }
     // The replies under them (each checked against its post, so they go after the posts).

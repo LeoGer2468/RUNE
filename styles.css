@@ -1204,3 +1204,53 @@ button.attach-button { border: 0; background: none; font: inherit; font-size: va
 
 .note-action { display: flex; align-items: center; gap: 14px; }
 .person-actions:has([data-follow-answer]) { display: flex; align-items: center; gap: 14px; }
+
+/* ─── Profile extras ──────────────────────────────────────────────────── */
+.profile-header .pronouns { margin-left: 10px; padding-left: 10px; border-left: 1px solid var(--line-strong); }
+.status-line { margin-top: 10px; display: inline-block; max-width: 56ch; padding: 4px 12px 4px 10px; background: var(--sunken); font-size: var(--t-m); clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%); overflow-wrap: anywhere; }
+.profile-extras { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 28px 36px; padding: 6px 0 26px; }
+.extras-title { display: flex; align-items: center; gap: 8px; font-size: var(--t-s); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-bottom: 12px; }
+.extras-title .icon { width: 17px; height: 17px; }
+.song-list, .game-list, .edit-list, .song-results { list-style: none; margin: 0; padding: 0; }
+.profile-extras > :has(.song-list) { grid-column: 1 / -1; }
+.song-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 18px 14px; }
+.song { display: grid; align-content: start; gap: 9px; }
+.song-art { position: relative; width: 100%; aspect-ratio: 1; }
+.song-cover { display: grid; place-items: center; width: 100%; height: 100%; object-fit: cover; background: var(--sunken); color: var(--dim); }
+.song-cover.small { width: 44px; height: 44px; flex: none; }
+.song-cover.no-art .icon { width: 28px; height: 28px; }
+.song-cover.small.no-art .icon { width: 20px; height: 20px; }
+.song-play { position: absolute; inset: auto 6px 6px auto; display: grid; place-items: center; width: 34px; height: 34px; background: var(--weld); color: var(--on-weld); clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); opacity: 0; transition: opacity .15s; }
+.song-play .icon { width: 15px; height: 15px; }
+.song:hover .song-play, .song-play:focus-visible, .song-play.playing { opacity: 1; }
+@media (hover: none) { .song-play { opacity: 1; } }
+.song-text, .game-text, .edit-text { min-width: 0; display: grid; }
+.song-text strong, .game-text strong, .edit-text strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.song-text small, .game-text small, .edit-text small { color: var(--dim); font-size: var(--t-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.song-text .text-button { justify-self: start; font-size: var(--t-xs); margin-top: 2px; }
+.game-list { display: grid; gap: 4px; }
+.game { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 6px 0; }
+.game-tile { display: grid; place-items: center; width: 44px; height: 44px; background: var(--dye); color: var(--on-dye); font-weight: 800; font-size: var(--t-s); letter-spacing: .02em; clip-path: polygon(0 5px, 100% 0, 100% calc(100% - 5px), 0 100%); flex: none; }
+.game-handle { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.field-pair label { display: block; font-size: var(--t-s); font-weight: 600; margin: 18px 0 6px; }
+.field-pair input { width: 100%; padding: 10px 13px; }
+@media (max-width: 520px) { .field-pair { grid-template-columns: 1fr; } }
+#extras-editor { max-width: 560px; }
+#extras-editor > label { display: block; font-size: var(--t-s); font-weight: 600; margin: 14px 0 6px; }
+.edit-list, .song-results { display: grid; gap: 2px; margin: 8px 0 4px; }
+.edit-list li, .song-results li { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
+.edit-list li + li, .song-results li + li { border-top: 1px solid var(--line); }
+.edit-text { flex: 1; }
+.edit-actions { display: flex; }
+.edit-actions .icon-button { width: 34px; height: 34px; }
+.edit-actions [data-extra*="/up/"] .icon, .edit-actions .off:first-child .icon { transform: rotate(90deg); }
+.edit-actions [data-extra*="/down/"] .icon, .edit-actions .off:nth-child(2) .icon { transform: rotate(90deg); }
+.song-results .outline-button { min-height: 34px; padding: 0 14px; }
+.song-results li.muted { color: var(--dim); font-size: var(--t-s); }
+.game-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 12px; margin-top: 12px; }
+.game-form > span { display: grid; gap: 6px; flex: 1 1 150px; }
+.game-form label { font-size: var(--t-s); font-weight: 600; }
+.game-form input, .game-form select { width: 100%; min-height: 44px; padding: 0 12px; }
+.game-form .outline-button { min-height: 44px; gap: 6px; }
+.game-form [hidden] { display: none; }

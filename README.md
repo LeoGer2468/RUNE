@@ -28,7 +28,7 @@ Only the site files (`index.html`, `app.js`, `communities.js`, `calls.js`, `page
 
    This uploads [`firestore.rules`](firestore.rules) and [`firestore.indexes.json`](firestore.indexes.json). Indexes take a few minutes to build; the Following tab, channel pages, tag pages, search and profiles show an error until they're ready.
 
-   **Upgrading from before private accounts and search?** Posts written earlier lack two fields (`private` and `words`), and feeds leave them out until they have them. After deploying, an admin opens **Moderation > Upkeep** and runs it once. (Each person's browser also does their own posts when they next sign in.)
+   **Upgrading from before private accounts and search?** Posts written earlier lack two fields (`private` and `words`), and feeds leave them out until they have them. This now happens by itself: the first time an admin signs in after deploying, their browser brings everyone's posts up to date, and each person's browser does their own when they next sign in. **Moderation > Upkeep** runs it again by hand.
 
 6. **Run it** from this folder:
 
@@ -191,6 +191,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - **Who can reply**: everyone, people you follow, friends, or nobody, chosen per post
 - **Editing replies**, which marks them as edited
 - Changing your email (with confirmation sent to the new address) and password, and **downloading your data** as a file, from Settings
+- **Profile extras** (Settings > Songs and games): pronouns, a status line, up to five songs "on repeat" and up to eight games "in rotation" with the name used in each (Roblox, Minecraft, Fortnite, Valorant and others, or any game by name). Songs are found through Apple's public song search, which supplies the cover, an Apple Music link and a 30-second preview that plays only when tapped. Nothing is copied: covers load from Apple's servers, and the rules only accept addresses there. What someone types in the song search is sent to Apple.
 - **Private accounts** (Settings > Privacy): new posts, and the replies under them, are for followers only, and each new follower asks first. Requests come with Approve and Decline on the Notifications page and in Settings. People already following stay. Posts keep the privacy they were written with; Settings has buttons to make all of them private or public. A private post can't be quoted. Replies someone wrote on other people's public posts stay public
 - **Group conversations**: up to 20 people, with a name. Whoever starts one owns it and can remove people. Anyone in it can invite, but only people who would take a message from them, and each person joins by accepting. Leaving hands ownership to someone else; the last one out closes it. Messages from people you've blocked or muted are hidden there
 - **Voice and video calls**, one to one, between people with an accepted conversation (the buttons are at the top of it). Sound and picture go straight between the two browsers (WebRTC); Firestore only carries the setup. There's no relay (TURN) server, so people on some strict office, school or mobile networks can't connect, and the call says so. Unanswered calls stop ringing after 45 seconds

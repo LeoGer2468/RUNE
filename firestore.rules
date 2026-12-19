@@ -420,7 +420,8 @@ service cloud.firestore {
         // The username must be claimed in the same write.
         && getAfter(doc(/usernames/$(request.resource.data.username))).data.uid == uid();
       allow update: if signedIn() && userId == uid() && !suspended()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio', 'avatar', 'website', 'dye', 'pinned', 'dms', 'private'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'bio', 'avatar', 'website', 'dye', 'pinned', 'dms', 'private', 'pronouns', 'status', 'songs', 'games'])
+        && extrasOk(request.resource.data)
         && validText(request.resource.data.displayName, 40)
         // A private account: only approved followers see its posts.
         && request.resource.data.get('private', false) is bool
@@ -432,6 +433,46 @@ service cloud.firestore {
         && validWebsite(request.resource.data.get('website', ''))
         && request.resource.data.get('dye', '') in ['', 'woad', 'iron', 'moss', 'walnut', 'orchil', 'madder', 'weld', 'ochre']
         && pinOk(request.resource.data.get('pinned', ''), resource.data.get('pinned', ''));
+      // Profile extras: pronouns, a status line, up to five favourite songs (found
+      // through Apple's song search, so covers and links can only point there) and
+      // up to eight games with the name used in each. Must match PROFILE in app.js.
+      // Each list is checked only when it changes: both at once would run past
+      // Firestore's limit on how much one rule may evaluate.
+      function extrasOk(d) {
+        let changed = d.diff(resource.data).affectedKeys();
+        return shortText(d.get('pronouns', ''), 30) && shortText(d.get('status', ''), 80)
+          && (!changed.hasAny(['status']) || !filtered(d.get('status', '')))
+          && (!changed.hasAny(['songs']) || songsOk(d.songs))
+          && (!changed.hasAny(['games']) || gamesOk(d.games))
+          && !changed.hasAll(['songs', 'games']);
+      }
+      function songsOk(songs) {
+        return songs is list && songs.size() <= 5
+          && (songs.size() < 1 || songOk(songs[0])) && (songs.size() < 2 || songOk(songs[1]))
+          && (songs.size() < 3 || songOk(songs[2])) && (songs.size() < 4 || songOk(songs[3]))
+          && (songs.size() < 5 || songOk(songs[4]));
+      }
+      function gamesOk(games) {
+        return games is list && games.size() <= 8
+          && (games.size() < 1 || gameOk(games[0])) && (games.size() < 2 || gameOk(games[1]))
+          && (games.size() < 3 || gameOk(games[2])) && (games.size() < 4 || gameOk(games[3]))
+          && (games.size() < 5 || gameOk(games[4])) && (games.size() < 6 || gameOk(games[5]))
+          && (games.size() < 7 || gameOk(games[6])) && (games.size() < 8 || gameOk(games[7]));
+      }
+      function shortText(t, max) { return t is string && t.size() <= max; }
+      function songOk(x) {
+        return x is map && x.keys().hasOnly(['title', 'artist', 'art', 'link', 'preview'])
+          && validText(x.title, 120) && validText(x.artist, 120)
+          && (x.get('art', '') == '' || x.art.matches('^https://is[0-9]{1,2}-ssl[.]mzstatic[.]com/image/thumb/[A-Za-z0-9/._~%-]{10,400}$'))
+          && (x.get('link', '') == '' || x.link.matches('^https://music[.]apple[.]com/[A-Za-z0-9/._~%?=&-]{5,400}$'))
+          && (x.get('preview', '') == '' || x.preview.matches('^https://audio-ssl[.]itunes[.]apple[.]com/[A-Za-z0-9/._~%-]{10,400}$'));
+      }
+      function gameOk(x) {
+        return x is map && x.keys().hasOnly(['game', 'name', 'handle'])
+          && x.game in ['roblox', 'minecraft', 'fortnite', 'valorant', 'league', 'cs2', 'apex', 'overwatch', 'rocketleague', 'genshin', 'steam', 'xbox', 'playstation', 'switch', 'epic', 'other']
+          && (x.game == 'other' ? validText(x.name, 40) : x.get('name', '') == '')
+          && validText(x.handle, 40);
+      }
       // Only your own post can be pinned. (Checked when it changes: the post may be gone later.)
       function pinOk(now, before) {
         return now == before || now == '' || (now is string && get(doc(/posts/$(now))).data.authorId == uid());
@@ -606,7 +647,9 @@ service cloud.firestore {
       }
 
       // Counter updates, only alongside the matching like or comment write; or an edit.
-      allow update: if signedIn() && (likeChange() || commentAdded() || commentRemoved() || edited() || voteChange() || privacyChange() || upkeep());
+      // The two that read no other documents go first, so a batch of many of them
+      // stays under Firestore's limit of 20 document reads per request.
+      allow update: if signedIn() && (upkeep() || privacyChange() || likeChange() || commentAdded() || commentRemoved() || edited() || voteChange());
 
       // One count moves by one, alongside the vote it belongs to.
       function voteChange() {
@@ -675,7 +718,7 @@ service cloud.firestore {
             || (who == 'friends' && friends(p.authorId));
         }
         // Authors can change their words (it says so), and the post's author can let a held reply through.
-        allow update: if signedIn() && (reworded() || letThrough() || replyUpkeep());
+        allow update: if signedIn() && (replyUpkeep() || reworded() || letThrough());
         // Replies from before private accounts get the field once, matching their post.
         // Also, whoever wrote the post can bring its replies in line after changing its privacy.
         function replyUpkeep() {
