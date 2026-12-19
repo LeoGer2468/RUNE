@@ -10,7 +10,7 @@ firebase deploy --only firestore,hosting
 
 Always publish the rules and the site together. Posting, replying, messaging, following and reporting each write a rate-limit record that the rules insist on, so an old site with new rules (or the reverse) can't post.
 
-Only the site files (`index.html`, `app.js`, `communities.js`, `pages.js`, `styles.css`, `config.js`, `icon.svg`, `manifest.webmanifest`) are published; `firebase.json` lists what's excluded.
+Only the site files (`index.html`, `app.js`, `communities.js`, `calls.js`, `pages.js`, `theme.js`, `styles.css`, `config.js`, `icon.svg`, `manifest.webmanifest`) are published; `firebase.json` lists what's excluded.
 
 ## Setup
 
@@ -26,7 +26,9 @@ Only the site files (`index.html`, `app.js`, `communities.js`, `pages.js`, `styl
    firebase deploy --only firestore
    ```
 
-   This uploads [`firestore.rules`](firestore.rules) and [`firestore.indexes.json`](firestore.indexes.json). Indexes take a few minutes to build; the Following tab, channel pages, tag pages and profiles show an error until they're ready.
+   This uploads [`firestore.rules`](firestore.rules) and [`firestore.indexes.json`](firestore.indexes.json). Indexes take a few minutes to build; the Following tab, channel pages, tag pages, search and profiles show an error until they're ready.
+
+   **Upgrading from before private accounts and search?** Posts written earlier lack two fields (`private` and `words`), and feeds leave them out until they have them. After deploying, an admin opens **Moderation > Upkeep** and runs it once. (Each person's browser also does their own posts when they next sign in.)
 
 6. **Run it** from this folder:
 
@@ -42,11 +44,23 @@ Only the site files (`index.html`, `app.js`, `communities.js`, `pages.js`, `styl
 2. **A contact address.** Set `contactEmail` in `config.js` to an address someone reads. It appears on the Contact page and throughout the legal pages, which say plainly that there isn't one until then.
 3. **Legal review.** The Terms, Privacy Policy, Community Guidelines, Cookie Policy and Copyright Policy in `pages.js` are drafts. Points for a lawyer are marked "For legal review" on the pages themselves. Don't rely on them before that review.
 4. **A moderator** (see below).
-5. **Sign-up abuse.** In the console, turn on App Check (reCAPTCHA) for Firestore and Authentication, and email enumeration protection under Authentication > Settings. RUNE doesn't include App Check code yet.
+5. **Sign-up abuse.** Turn on email enumeration protection under Authentication > Settings, and set up App Check:
+   1. Make a reCAPTCHA v3 key at google.com/recaptcha/admin, with your site's domains (`runeonline.web.app` and any custom one).
+   2. In the Firebase console, App Check > Apps, register the web app with that key's secret.
+   3. Put the site key (the public one) in `config.js` as `appCheckKey`, and deploy.
+   4. Watch App Check > APIs for a day or two. Once nearly every request is verified, press **Enforce** for Firestore and Authentication. Before that, nothing is refused.
 
-## Moderation
+## Admins and moderation
 
-To make someone a moderator, add a document to the `moderators` collection in the Firebase console. Its id is their user id (Authentication > Users); it can hold anything, such as a `note`. Nothing in RUNE can add one. They'll see **Moderation** in the sidebar the next time they load the page.
+**Admins** are listed by user id in two places that must match: `adminIds()` in `firestore.rules` and `ADMINS` in `app.js` (plus `ADMIN_UIDS` in `worker/wrangler.toml`, so they can take down files). It's @leo to begin with. An id, not a username, so nobody gets in by claiming a freed name. Admins can do everything moderators can, and on the Moderation page they also have:
+
+- **Team**: add and remove moderators, by username. Each change goes in the log.
+- **Channels**: open new channels (and close ones they opened). The starting channels in `CHANNELS` can't be closed.
+- **Filter**: a list of words or phrases that posts and replies may not contain. Whole words only, case ignored. The rules enforce it, so it can't be got round by a script.
+
+Admins can't be suspended, only admins can suspend a moderator, and only admins may use names like "Admin", "Support" or "Official" as a display name. Profiles of admins carry an Admin badge.
+
+**Moderators** can be added from the Team tab, or by hand in the console (a document in `moderators` whose id is the user id). They'll see **Moderation** in the sidebar the next time they load the page.
 
 - **Reports** wait in a queue, with a copy of what was said when it was reported. A moderator can remove the post or reply, suspend the account, or close the report.
 - **Removing** moves the original to `removedPosts` or `removedComments`, so it can be put back exactly. Its photos and clips are kept too.
@@ -55,7 +69,10 @@ To make someone a moderator, add a document to the `moderators` collection in th
 
 Community messages and whole communities can be reported too. Taking one of those down can't be undone, since no copy of people's messages is kept. A community that's taken down can no longer be opened, but its rooms and messages stay in the database until you delete them in the console (`firebase firestore:delete communities/<id> --recursive`).
 
-There are no automatic bans. Direct messages can't be reported yet, and moderators can't read them. Nor can they read private communities.
+- **Appeals**: a suspended person can write one appeal from Settings. Moderators see it under Appeals, and can lift the suspension or keep it, with a reply the person sees. They can appeal again after an answer.
+- **Direct messages** can be reported by the person who received them. The report carries a copy of that one message; moderators still can't read conversations, and there's nothing to remove, but they can suspend.
+
+There are no automatic bans. Moderators can't read private communities.
 
 ### Limits on posting
 
@@ -64,11 +81,13 @@ There are no automatic bans. Direct messages can't be reported yet, and moderato
 | Posts | 15 s | 20 | 5 |
 | Replies | 3 s | 100 | 20 |
 | Messages | | 300 | 300 |
-| Follows | | 60 | 20 |
+| Follows and friend requests | | 60 | 20 |
+| Likes | | 500 | 150 |
 | Reports | 3 s | 20 | 20 |
 | New communities | 5 s | 5 | 2 |
+| Calls | 10 s | 30 | 10 |
 
-Messages covers direct messages and communities together.
+Messages covers direct messages (one to one and groups) and communities together. Follows, friend requests and follow requests share one limit.
 
 The same post text, or a reply of 20 characters or more, is refused if it matches one of that person's last five. The numbers are in `limitsFor()` in `firestore.rules` (which enforces them) and `LIMITS` in `app.js` (which explains them); keep the two the same.
 
@@ -160,18 +179,28 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - Installing RUNE to a home screen (`manifest.webmanifest`). There's no offline mode
 - Profile editing in Settings; pictures are cropped and shrunk in the browser and stored with the profile (no Firebase Storage needed)
 - Joining and leaving channels, channel pages with their own composer, real member counts, and channel search
-- Explore: a wall of recent photos, clips and writing you can filter, new members, channels, and a search across usernames, channels and the 100 most recent posts
+- Explore: a wall of recent photos, clips and writing you can filter, new members, channels, and **search** across usernames, channels and the words of every public post. Each post keeps a list of its words (`words`, at most 60), so Firestore can find posts by one word; the other words are checked in the browser. It matches whole words, not parts of them or misspellings
 - Long posts (over 600 characters) get a reading layout; if the first line is short it becomes the title
 - **Notifications** when someone likes, quotes or replies to your post, names you or follows you, with an unread count in the sidebar and tab bar. Likes on one post are grouped; undoing a like, reply or follow removes its notification
 - A page for each post (`#/p/<id>`) that notifications link to
 - **Photo posts** (up to 4 photos) and **Clips** (videos up to 60 seconds, 50 MB). The Clips page lists the 30 newest clips and ends there. Opening a clip plays it once; nothing loops, plays by itself in a feed, or plays at the same time as another video. Arrow keys move between clips, and photos open in a full-screen viewer. Deleting a post deletes its files
-- **DMs**: one-to-one conversations that update live, with unread markers. You can start a conversation with someone who follows you; once it exists, both people can reply. A Message button appears on profiles when that's possible
+- **DMs**: one-to-one conversations that update live, with unread markers. Settings > Messages picks who can start one with you: everyone, people you follow (the default), friends, or nobody. Friends can always write to each other. People outside that choice, or whom you've restricted, arrive as **message requests**, which you can accept or block; they don't see whether you've read them. You can delete your own messages and report the other person's
+- **Friends** (`#/friends`): one person asks, the other accepts. Friends are separate from following, are shown on profiles, and can message each other and reply to friends-only posts
+- **Restrict**, alongside block and mute: a restricted person's replies to your posts are held where only they and you can see them, until you let one through; their messages become requests; they can't name or quote you in a notification. They aren't told
+- **Polls** of two to four choices, one vote each, with results after you vote
+- **Who can reply**: everyone, people you follow, friends, or nobody, chosen per post
+- **Editing replies**, which marks them as edited
+- Changing your email (with confirmation sent to the new address) and password, and **downloading your data** as a file, from Settings
+- **Private accounts** (Settings > Privacy): new posts, and the replies under them, are for followers only, and each new follower asks first. Requests come with Approve and Decline on the Notifications page and in Settings. People already following stay. Posts keep the privacy they were written with; Settings has buttons to make all of them private or public. A private post can't be quoted. Replies someone wrote on other people's public posts stay public
+- **Group conversations**: up to 20 people, with a name. Whoever starts one owns it and can remove people. Anyone in it can invite, but only people who would take a message from them, and each person joins by accepting. Leaving hands ownership to someone else; the last one out closes it. Messages from people you've blocked or muted are hidden there
+- **Voice and video calls**, one to one, between people with an accepted conversation (the buttons are at the top of it). Sound and picture go straight between the two browsers (WebRTC); Firestore only carries the setup. There's no relay (TURN) server, so people on some strict office, school or mobile networks can't connect, and the call says so. Unanswered calls stop ringing after 45 seconds
+- **Sounds** for new messages, notifications, friend and follow requests and group invitations, and a ring for calls. They're made in the browser (no sound files) and can be turned off in Settings > Appearance, per device. Nothing plays for a conversation you're looking at
 
 ## Not built yet
 
-Live has a page (`#/live`) that says so plainly, and isn't in the sidebar. Reporting or deleting direct messages, editing replies, group DMs, voice and video calls, creating new channels, and full search across all posts come in later phases.
+Live has a page (`#/live`) that says so plainly, and isn't in the sidebar. Not built: group calls, and search that finds parts of words or misspellings (that needs a search service). Push notifications, link previews, an offline mode and two-step sign-in need a server or a paid Firebase plan.
 
-The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match.
+The starting channels are listed in `app.js` (`CHANNELS`) and `firestore.rules` (`channelIds()`); the two lists must match. Admins can open more from the Moderation page; those live in the `channels` collection.
 
 ## Design
 
@@ -216,4 +245,10 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - People can only delete their own files, and only once nothing they've posted uses them. The media Worker checks the sign-in, the owner, the posts and the messages each time.
 - Private communities, their rooms, messages and member lists can only be read by their members, and joining takes a working invite. Nobody can add anyone but themselves, and a ban holds even with an invite.
 - File addresses are long and random but not secret: anyone who has one can open the file, wherever it was posted.
-- Conversations and their messages can only be read by the two people in them. A new conversation needs the other person to follow you, and no one can send a message as someone else.
+- Conversations and their messages can only be read by the two people in them. A new conversation follows the other person's message setting (or arrives as a request), and no one can send a message as someone else. A conversation's preview can only change alongside a real message.
+- Nobody can ask whether two other people have a conversation, or whether someone else belongs to a private community.
+- Posts, replies, messages and communities must have Firestore's own kind of id, and the app ignores anything else, so no id can carry code into the page.
+- A poll's counts start at zero and change only with a vote, one per person. A friendship needs a request from the other person, deleted in the same write.
+- The site sends a Content-Security-Policy and other security headers (`firebase.json`). If you add a script, font or media host, add it there too. Inline scripts are refused, which is why the theme script is `theme.js`.
+
+**Deploy the rules and the site together** (`firebase deploy --only firestore,hosting`): the new app needs the new rules, and the new rules refuse some writes the old app made.

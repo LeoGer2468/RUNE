@@ -107,7 +107,9 @@ export async function idsInUse(env, { uid, token }, ids) {
   for (let i = 0; i < ids.length; i += 30) { // array-contains-any takes up to 30 values
     const values = ids.slice(i, i + 30).map((stringValue) => ({ stringValue }));
     const any = ["mediaIds", "ARRAY_CONTAINS_ANY", { arrayValue: { values } }];
-    (await runQuery(env, token, "posts", ["mediaIds"], [any])).forEach(add);
+    // Only this person's own posts can hold their files, and the rules only answer for those
+    // (other people's may be private).
+    (await runQuery(env, token, "posts", ["mediaIds"], [["authorId", "EQUAL", { stringValue: uid }], any])).forEach(add);
     // authorId in communities, senderId in direct messages. The rules let people search their own.
     for (const field of ["authorId", "senderId"]) {
       (await runQuery(env, token, "messages", ["mediaIds"], [[field, "EQUAL", { stringValue: uid }], any], true)).forEach(add);

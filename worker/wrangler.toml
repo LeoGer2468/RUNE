@@ -10,7 +10,7 @@ ALLOWED_ORIGINS = "https://runeonline.web.app,https://runeonline.firebaseapp.com
 # Your Cloudinary cloud name. It's public, and must match cloudName() in firestore.rules.
 CLOUDINARY_CLOUD_NAME = ""
 # Firebase user ids (comma separated) who see credit usage and warnings in Settings.
-ADMIN_UIDS = ""
+ADMIN_UIDS = "EeqbKVgXuoVOfPpO5EeSiFXJHH82"
 # Percent of the monthly credits at which to warn admins, and to pause uploads.
 USAGE_WARN_PERCENT = "75"
 USAGE_PAUSE_PERCENT = "90"

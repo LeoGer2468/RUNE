@@ -20,5 +20,8 @@ window.RUNE_CONFIG = {
   mediaUrl: "",
   // Shown on the Contact page and in the legal pages. Leave "" until there is an
   // address that someone reads.
-  contactEmail: ""
+  contactEmail: "",
+  // App Check: a reCAPTCHA v3 site key (it's public). Firebase console ->
+  // App Check -> Apps -> register with reCAPTCHA v3. Leave "" to skip it. See README.
+  appCheckKey: ""
 };

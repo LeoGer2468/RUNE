@@ -6,7 +6,7 @@
 import {
   $, $$, DYES, GONE, Notice, avatar, chatBox, checkMayAct, clock, currentRoute, dayHTML, deleteMedia, empty, escapeHTML,
   fail, fb, go, icon, isHidden, isModerator, loadProfiles, loading, logAction, me, mediaHTML, muted, blocked, namesIn, openReport, openSheet, pageHead, pageUnsubs,
-  patchList, plural, profileByUsername, profiles, reasonField, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
+  patchList, plural, profileByUsername, profiles, reasonField, SAFE_ID, safeDocs, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
 } from "./app.js";
 
 const PAGE_SIZE = 50;     // messages shown at first, and added by "Earlier messages"
@@ -41,6 +41,7 @@ export function start() {
     snap.docs.forEach((d) => {
       const m = d.data({ serverTimestamps: "estimate" });
       const id = m.communityId;
+      if (typeof id !== "string" || !SAFE_ID.test(id)) return; // ids go into the page
       now.add(id);
       const known = mine.get(id);
       const entry = Object.assign(known || { data: null }, { seen: m.seen || {}, mod: m.mod, joinedAt: m.joinedAt });
@@ -131,7 +132,7 @@ export async function renderCommunities(id, rid) {
   here = null;
   if (id) return renderCommunity(id, rid);
   const snap = await fb.getDocs(fb.query(col("communities"), fb.where("open", "==", true), fb.orderBy("members", "desc"), fb.limit(50)));
-  openList = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((c) => !blocked.has(c.ownerId));
+  openList = safeDocs(snap).map((d) => ({ id: d.id, ...d.data() })).filter((c) => !blocked.has(c.ownerId));
   const list = sorted();
   return `${pageHead("Communities", "Rooms people run themselves. Join one, or start your own.", `<button class="primary" data-hall="create">${icon("plus")}Start a community</button>`)}
     ${list.length ? `<h2 class="section-title">Yours</h2><div class="hall-list">${list.map(([cid, m]) => rowHTML({ id: cid, ...m.data }, true)).join("")}</div>` : ""}
@@ -391,13 +392,14 @@ const roomsHTML = () => {
 /* ─── A community ─────────────────────────────────────────────────────── */
 async function renderCommunity(id, rid) {
   const gone = () => empty("You can't see this community", "It's private, or it has been deleted. An invite link from someone who runs it will let you in.", "", `<a class="outline-button" href="#/communities">See open communities</a>`);
+  if (!SAFE_ID.test(id) || (rid && !SAFE_ID.test(rid))) return `<div class="hall-none">${gone()}</div>`;
   const [snap, member] = await Promise.all([fb.getDoc(ref("communities", id)), fb.getDoc(memberRef(id))]).catch((e) => {
     if (e.code !== "permission-denied") throw e;
     return [];
   });
   if (!snap?.exists()) return `<div class="hall-none">${gone()}</div>`;
   const data = snap.data();
-  const readRooms = (s) => s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+  const readRooms = (s) => safeDocs(s).map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
   const rooms = readRooms(await fb.getDocs(col("communities", id, "rooms")));
   // On a phone the rooms are a page of their own. With more space, open the first.
   const room = rooms.find((r) => r.id === rid) || (phone.matches ? null : rooms[0]);
@@ -485,7 +487,7 @@ function watchRoom(still) {
     fb.query(col("communities", here.id, "rooms", here.roomId, "messages"), fb.orderBy("createdAt"), fb.limitToLast(here.count)),
     async (snap) => {
       if (!still()) return;
-      here.messages = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+      here.messages = safeDocs(snap).map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
       here.more = snap.size === here.count;
       await loadProfiles(here.messages.flatMap((m) => [m.authorId, ...Object.keys(m.reactions || {})])).catch(console.error);
       await loadAnswered();

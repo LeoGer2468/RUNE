@@ -6,16 +6,7 @@
   <meta name="description" content="RUNE is an independent place to post, read and wander. Posts, photos and clips in channels, newest first.">
   <meta name="theme-color" content="#17362e">
   <title>RUNE</title>
-  <script>
-    // Set the theme before anything paints, so there's no flash. "system" follows the device.
-    (function () {
-      var pref = "system";
-      try { pref = localStorage.getItem("rune-theme") || "system"; } catch (e) {}
-      var dark = pref === "dark" || (pref !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-      document.documentElement.dataset.theme = dark ? "dark" : "light";
-      document.querySelector('meta[name="theme-color"]').content = dark ? "#0a1814" : "#17362e";
-    })();
-  </script>
+  <script src="theme.js"></script>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -96,6 +87,7 @@
         <button class="nav-item" title="Clips" data-page="clips" data-icon="clips" data-needs-media hidden><span class="nav-text">Clips</span></button>
         <button class="nav-item" title="Notifications" data-page="notifications" data-icon="bell" data-label="Notifications"><span class="nav-text">Notifications</span><span class="nav-badge" data-badge="notifications" hidden></span></button>
         <button class="nav-item" title="Messages" data-page="dms" data-icon="dms" data-label="Messages"><span class="nav-text">Messages</span><span class="nav-badge" data-badge="dms" hidden></span></button>
+        <button class="nav-item" title="Friends" data-page="friends" data-icon="friends" data-label="Friends"><span class="nav-text">Friends</span><span class="nav-badge" data-badge="friends" hidden></span></button>
         <button class="nav-item" title="Saved" data-page="saved" data-icon="saved"><span class="nav-text">Saved</span></button>
         <button class="nav-item" title="Moderation" data-page="moderation" data-icon="shield" id="nav-moderation" hidden><span class="nav-text">Moderation</span></button>
       </nav>
@@ -128,6 +120,7 @@
     <dialog class="sheet small" id="sheet-dialog" aria-labelledby="sheet-title"></dialog>
     <div class="menu" id="menu" role="menu" popover></div>
     <dialog class="viewer" id="viewer" aria-label="Photo viewer"></dialog>
+    <div class="call-panel" id="call-panel" role="region" aria-label="Call" hidden></div>
   </div>
   <div id="toast" class="toast" role="status" popover="manual"></div>
 

@@ -11,7 +11,19 @@ const SEARCH_WINDOW = 100; // Explore search looks through this many recent post
 const LONG_POST = 600;     // characters before a post is shown as long-form
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const RESERVED_RE = /^(.*_)?(rune|runeonline|shards|admin|administrator|moderator|mod|official|staff|support|security|system)(_.*)?$/; // must match firestore.rules
+// Display names that could pass for the people running RUNE. Must match reservedDisplay() in firestore.rules.
+const RESERVED_NAME_RE = /^(.*[^a-z0-9])?(admin|administrator|moderator|mod|mods|official|staff|support|security|system)([^a-z0-9].*)?$/s;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// RUNE's admins, by user id. Must match adminIds() in firestore.rules.
+const ADMINS = ["EeqbKVgXuoVOfPpO5EeSiFXJHH82"];
+// Document ids go into the page, so anything that isn't a plain id is left out.
+// (The rules only allow Firestore's own ids now; this also covers anything older.)
+const SAFE_ID = /^[A-Za-z0-9_]{1,128}$/;
+const safeDocs = (snap) => snap.docs.filter((d) => SAFE_ID.test(d.id));
+// Who can start a conversation with you. Must match mayStart() in firestore.rules.
+const DM_SETTINGS = { following: "People you follow, and friends", friends: "Friends only", everyone: "Anyone (others arrive as requests)", none: "Nobody new" };
+const REPLY_SETTINGS = { all: "Everyone", following: "People you follow", friends: "Your friends", none: "Only you" };
+const POLL_KEYS = ["a", "b", "c", "d"]; // must match pollOk() in firestore.rules
 // How often things can be done. The rules enforce these; here they're only used
 // to explain. gap: seconds between two. cap: an hour's worth, with newCap for
 // accounts under a day old. min: shorter texts can be repeated.
@@ -21,8 +33,11 @@ const LIMITS = {
   message: { gap: 0, newCap: 300, cap: 300, word: "messages" },
   follow: { gap: 0, newCap: 20, cap: 60, word: "follows" },
   report: { gap: 3, newCap: 20, cap: 20, word: "reports" },
-  community: { gap: 5, newCap: 2, cap: 5, word: "new communities" }
+  community: { gap: 5, newCap: 2, cap: 5, word: "new communities" },
+  like: { gap: 0, newCap: 150, cap: 500, word: "likes" },
+  call: { gap: 10, newCap: 10, cap: 30, word: "calls" }
 };
+const GROUP_MAX = 20; // people in a group conversation; must match firestore.rules
 const REASONS = { // ids must match reportOk() in firestore.rules
   spam: "Spam or repeated posting", harassment: "Harassment or threats", hate: "Hate or discrimination", violence: "Violence or incitement",
   sexual: "Sexual content or intimate images", impersonation: "Pretending to be someone else", scam: "A scam or malicious link",
@@ -92,6 +107,17 @@ let bootFailed = false;     // Firebase didn't load
 let blocked = new Set();    // people I've blocked
 let muted = new Set();      // people I've muted
 let isModerator = false;    // decides what's shown; the rules decide what's allowed
+let isAdmin = false;        // the same, for admins (ADMINS)
+let restricted = new Set(); // people I've restricted
+let friends = new Set();    // my friends' ids
+let friendsIn = new Set();  // people who've asked to be my friend
+let friendsOut = new Set(); // people I've asked
+let followAsks = new Set();  // people asking to follow my private account
+let followAsked = new Set(); // private accounts I've asked to follow
+let groupInvites = [];      // invitations to group conversations, kept live
+let calls = null;           // calls.js, loaded after signing in
+let filterRe = null;        // the admins' word filter, so a post can be refused before it's sent
+let filterWords = [];
 let suspension = null;      // { reason, until } while I'm suspended
 let saved = new Map();      // post id -> when I saved it
 const quoted = new Map();   // id -> a post that another post quotes, or null if it's gone
@@ -144,9 +170,21 @@ const ICONS = {
   play: '<path fill="currentColor" d="M7 4v16l13-8z"/>',
   more: '<path fill="currentColor" stroke="none" d="M4.5 9.7L6.8 12l-2.3 2.3L2.2 12zM12 9.7l2.3 2.3-2.3 2.3L9.7 12zM19.5 9.7l2.3 2.3-2.3 2.3-2.3-2.3z"/>',
   flag: "M5 22V3l7 3 7-3v11l-7 3-7-3",
+  friends: "M8 3l3.5 3.5L8 10 4.5 6.5zM16 3l3.5 3.5L16 10l-3.5-3.5zM2 21v-3l6-4 4 3 4-3 6 4v3",
+  restrict: "M12 2.5L20 6v8l-8 7.5L4 14V6zM8.5 13.5l7-3",
+  poll: "M5 21V11M10 21V4M15 21v-7M20 21V8",
+  download: "M12 3v12M6.5 10L12 15.5 17.5 10M4 21.5l16-2",
+  key: "M8 4l4 4-4 4-4-4zM11 11l9 9M16 16l2.5-2.5M18.5 18.5L21 16",
   block: "M12 2l10 10-10 10L2 12zM7 7l10 10",
   mute: "M11 4v16l-7-5V9zM15 9l6 6M21 9l-6 6",
   unmute: "M11 4v16l-7-5V9zM14.5 9l3 3-3 3M18 5l4 7-4 7",
+  lock: "M5 11l14-1v11l-14-1zM8 10.5V7l4-4 4 4v3.5",
+  phone: "M5 3l4 1 1 5-2 2 5 5 2-2 5 1 1 4-3 3-8-3-6-6-3-8z",
+  video: "M2 6l12 1v10l-12 1zM14 10l8-4v12l-8-4",
+  mic: "M12 2l3 2v8l-3 2-3-2V4zM5 10l2 5 5 3 5-3 2-5M12 18v4",
+  micoff: "M12 2l3 2v8l-3 2-3-2V4zM5 10l2 5 5 3 5-3 2-5M12 18v4M3 3l18 18",
+  videooff: "M2 6l12 1v10l-12 1zM14 10l8-4v12l-8-4M3 2l18 20",
+  sound: "M11 4v16l-7-5V9zM15 8l2 4-2 4M18 5l3 7-3 7",
   shield: "M12 2.5L20 6v8l-8 7.5L4 14V6z",
   logout: "M10 3L4 6v12l6 3M11 7l5 5-5 5M16.5 7l5 5-5 5"
 };
@@ -158,6 +196,7 @@ $$("[data-icon]").forEach((el) => el.insertAdjacentHTML("afterbegin", icon(el.da
 // strokes, the way runes are cut across wood grain. These are original
 // drawings, not historical runes; keep it that way when adding channels.
 const MARKS = {
+  lock: "M12 22l24-2v20l-24-2zM17 21.5V13l7-7 7 7v8.5",
   general: "M18 9l14 15-14 15L4 24zM30 9l14 15-14 15-14-15z",
   photography: "M24 4l20 20-20 20L4 24zM24 15l9 9-9 9-9-9z",
   technology: "M24 4l17 10v20L24 44 7 34V14zM7 14l17 10 17-10M24 24v20",
@@ -209,6 +248,21 @@ function richText(raw) {
     else out += `<a class="in-text" href="#/t/${encodeURIComponent(m[3].toLowerCase())}">#${escapeHTML(m[3])}</a>`;
   }
   return out + escapeHTML(raw.slice(at));
+}
+// The words a post can be found by: lowercase, each once, 2 to 30 letters long.
+// Must fit wordsOk() in firestore.rules.
+const SEARCH_WORD_RE = /[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu;
+function wordsIn(...texts) {
+  const words = new Set();
+  let size = 0;
+  for (const w of texts.join(" ").toLowerCase().match(SEARCH_WORD_RE) || []) {
+    const word = w.replace(/['’]s$/, "").replace(/['’]/g, "");
+    if (word.length < 2 || word.length > 30 || words.has(word)) continue;
+    if (words.size >= 60 || size + word.length + 1 > 1200) break;
+    words.add(word);
+    size += word.length + 1;
+  }
+  return [...words];
 }
 const tagsIn = (raw) => [...new Set([...raw.matchAll(RICH_RE)].filter((m) => m[3]).map((m) => m[3].toLowerCase()))].slice(0, 5);
 // A text with more than ten @ signs tells nobody; the rules say the same.
@@ -349,6 +403,12 @@ async function boot() {
     ]);
     if (typeof cfg.mediaUrl === "string" && /^https?:\/\/[^\s"'<>]+$/.test(cfg.mediaUrl)) mediaBase = cfg.mediaUrl.replace(/\/+$/, "");
     const instance = app.initializeApp(fbConfig);
+    // App Check proves requests come from RUNE itself, not a script. It needs a
+    // reCAPTCHA v3 site key in config.js (see README), and is skipped without one.
+    if (typeof cfg.appCheckKey === "string" && cfg.appCheckKey && !cfg.useEmulators) {
+      const check = await import(`${SDK}/firebase-app-check.js`);
+      check.initializeAppCheck(instance, { provider: new check.ReCaptchaV3Provider(cfg.appCheckKey), isTokenAutoRefreshEnabled: true });
+    }
     fb = { ...auth, ...store, auth: auth.getAuth(instance), db: store.getFirestore(instance) };
     // Local development against the Firebase Emulator Suite (see README).
     if (cfg.useEmulators && ["localhost", "127.0.0.1"].includes(location.hostname)) {
@@ -373,13 +433,25 @@ async function boot() {
       conversations = [];
       blocked = new Set();
       muted = new Set();
+      restricted = new Set();
+      friends = new Set();
+      friendsIn = new Set();
+      friendsOut = new Set();
+      filterRe = null;
+      filterWords = [];
       isModerator = false;
+      isAdmin = false;
+      setBadge("friends", 0);
       suspension = null;
       saved = new Map();
       quoted.clear();
       shownMedia.clear();
       dropChatFiles();
       hall?.stop();
+      calls?.stop();
+      followAsks = new Set();
+      followAsked = new Set();
+      groupInvites = [];
       commentCache.clear();
       postCache.clear();
       shownRoute = null;
@@ -412,9 +484,11 @@ async function enterApp(user) {
     if (!snap.exists()) throw new Error("profile missing");
     me = { id: user.uid, email: user.email, ...snap.data() };
     profiles.set(me.id, me);
-    [hall] = await Promise.all([import("./communities.js"), loadChannels(), loadFollowing(), loadSafety(), loadSaved()]);
+    [hall, calls] = await Promise.all([import("./communities.js"), import("./calls.js"), loadChannels(), loadFollowing(), loadSafety(), loadSaved()]);
     startGlobalListeners();
     hall.start();
+    calls.start();
+    upkeepMine();
     showApp();
     startMedia();
   } catch (e) {
@@ -423,15 +497,22 @@ async function enterApp(user) {
   }
 }
 
+// The starting channels, plus any the admins have made (channels/<id>).
+const CHANNEL_ID_RE = /^[a-z0-9]{2,24}$/; // must match /channels in firestore.rules
 async function loadChannels() {
   const { collection, query, where, getDocs, getCountFromServer, db } = fb;
   const members = collection(db, "channelMembers");
+  const made = await getDocs(collection(db, "channels")).catch((e) => { console.error(e); return { docs: [] }; });
+  const extra = made.docs
+    .filter((d) => CHANNEL_ID_RE.test(d.id) && !CHANNELS.some((c) => c.id === d.id))
+    .map((d) => ({ id: d.id, name: String(d.data().name || d.id), description: String(d.data().description || ""), dye: DYES.includes(d.data().dye) ? d.data().dye : "iron", custom: true }));
+  const all = [...CHANNELS, ...extra].sort((a, b) => a.name.localeCompare(b.name));
   const [mine, ...counts] = await Promise.all([
     getDocs(query(members, where("uid", "==", me.id))),
-    ...CHANNELS.map((c) => getCountFromServer(query(members, where("channelId", "==", c.id))))
+    ...all.map((c) => getCountFromServer(query(members, where("channelId", "==", c.id))))
   ]);
-  channels = CHANNELS.map((c, i) => ({ ...c, members: counts[i].data().count }));
-  joined = new Set(mine.docs.map((d) => d.data().channelId));
+  channels = all.map((c, i) => ({ ...c, members: counts[i].data().count }));
+  joined = new Set(mine.docs.map((d) => d.data().channelId).filter((id) => channels.some((c) => c.id === id)));
 }
 
 async function loadFollowing() {
@@ -446,22 +527,50 @@ async function loadSaved() {
   saved = new Map(snap.docs.map((d) => [d.data().postId, toDate(d.data().createdAt)]));
 }
 
-// Who I've blocked or muted, whether I'm suspended, and whether I moderate.
+// Who I've blocked, muted or restricted, my friends, whether I'm suspended,
+// whether I moderate, and the word filter.
 async function loadSafety() {
   const { collection, query, where, getDocs, getDoc, doc, db } = fb;
-  const [blocks, mutes, mod, sus] = await Promise.all([
-    getDocs(query(collection(db, "blocks"), where("blockerId", "==", me.id))),
-    getDocs(query(collection(db, "mutes"), where("muterId", "==", me.id))),
+  const mine = (col, field) => getDocs(query(collection(db, col), where(field, "==", me.id)));
+  const [blocks, mutes, restricts, mod, sus, pals, asks, filter] = await Promise.all([
+    mine("blocks", "blockerId"), mine("mutes", "muterId"), mine("restricts", "restricterId"),
     getDoc(doc(db, "moderators", me.id)),
-    getDoc(doc(db, "suspensions", me.id))
+    getDoc(doc(db, "suspensions", me.id)),
+    getDocs(query(collection(db, "friends"), where("members", "array-contains", me.id))),
+    mine("friendRequests", "from"),
+    getDoc(doc(db, "settings", "filter")).catch(() => null)
   ]);
   blocked = new Set(blocks.docs.map((d) => d.data().blockedId));
   muted = new Set(mutes.docs.map((d) => d.data().mutedId));
-  isModerator = mod.exists();
+  restricted = new Set(restricts.docs.map((d) => d.data().restrictedId));
+  friends = new Set(pals.docs.map((d) => d.data().members.find((m) => m !== me.id)));
+  friendsOut = new Set(asks.docs.map((d) => d.data().to));
+  isAdmin = ADMINS.includes(me.id);
+  isModerator = isAdmin || mod.exists();
   const s = sus.data();
   suspension = s?.active && (!s.until || toDate(s.until) > new Date()) ? s : null;
+  setFilter(filter?.data());
 }
 const isHidden = (uid) => blocked.has(uid) || muted.has(uid);
+
+// The filter is kept as a list of words. The pattern sent to the rules is
+// built from them here, with everything escaped, so it always compiles (in
+// JavaScript and in the rules' RE2 alike).
+const FILTER_WORD_RE = /^[\p{L}\p{N}][\p{L}\p{N} '-]{0,39}$/u;
+function filterPattern(words) {
+  const esc = words.map((w) => w.toLowerCase().trim().split(/\s+/).join("\\s+")); // - and ' need no escaping in either engine
+  return `(?s)(.*[^\\p{L}\\p{N}])?(${esc.join("|")})([^\\p{L}\\p{N}].*)?`;
+}
+function setFilter(data) {
+  filterWords = Array.isArray(data?.words) ? data.words.filter((w) => typeof w === "string" && FILTER_WORD_RE.test(w)) : [];
+  try {
+    filterRe = filterWords.length ? new RegExp("^" + filterPattern(filterWords).replace("(?s)", "") + "$", "su") : null;
+  } catch { filterRe = null; }
+}
+function checkFilter(text) {
+  if (filterRe && filterRe.test(text.toLowerCase())) throw new Notice("That uses a word RUNE doesn't allow. Change it and try again.");
+}
+const pairId = (a, b) => [a, b].sort().join("_");
 
 // Load any profiles not already cached. Firestore "in" takes up to 30 ids.
 async function loadProfiles(ids) {
@@ -471,6 +580,65 @@ async function loadProfiles(ids) {
     const snap = await getDocs(query(collection(db, "users"), where(documentId(), "in", missing.slice(i, i + 30))));
     snap.forEach((d) => profiles.set(d.id, { id: d.id, ...d.data() }));
   }
+}
+
+/* ─── Sounds ──────────────────────────────────────────────────────────── */
+// Made in the browser with Web Audio, so there are no sound files to fetch.
+// Browsers stay silent until the person has clicked or typed on the page.
+const soundsOn = () => { try { return localStorage.getItem("rune-sounds") !== "off"; } catch { return true; } };
+let audio = null;
+function audioContext() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  audio ||= new Ctx();
+  if (audio.state === "suspended") audio.resume().catch(() => {});
+  return audio;
+}
+["pointerdown", "keydown"].forEach((type) => document.addEventListener(type, () => audioContext(), { once: true, capture: true }));
+// [frequency, start, length, wave]: two rising notes for a message, one for
+// anything else, and a falling pair, repeated, for a call.
+const CHIMES = {
+  message: [[880, 0, 0.14], [1318.5, 0.1, 0.24]],
+  notice: [[659.25, 0, 0.3, "triangle"]],
+  ring: [[740, 0, 0.35], [587.3, 0.42, 0.5]]
+};
+let lastChime = 0;
+function chime(kind, always = false) {
+  if (!always && !soundsOn()) return;
+  const ctx = audioContext();
+  if (!ctx || ctx.state !== "running") return;
+  if (!always && kind !== "ring" && Date.now() - lastChime < 1500) return; // a burst plays once
+  lastChime = Date.now();
+  const now = ctx.currentTime;
+  CHIMES[kind].forEach(([freq, at, length, type = "sine"]) => {
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, now + at);
+    gain.gain.exponentialRampToValueAtTime(0.09, now + at + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + at + length);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now + at);
+    osc.stop(now + at + length + 0.05);
+  });
+}
+let ringTimer = null;
+function startRinging() {
+  stopRinging();
+  chime("ring");
+  ringTimer = setInterval(() => chime("ring"), 2400);
+}
+function stopRinging() {
+  clearInterval(ringTimer);
+  ringTimer = null;
+}
+// Something new arrived: a sound the first time each thing is seen, never for
+// what was already there when the page loaded.
+function newArrivals(seen, ids) {
+  const fresh = seen.primed && ids.some((id) => !seen.ids.has(id));
+  seen.ids = new Set(ids);
+  seen.primed = true;
+  return fresh;
 }
 
 /* ─── Live listeners & unread badges ──────────────────────────────────── */
@@ -488,29 +656,45 @@ function setBadge(name, n) {
     el.textContent = n > 99 ? "99+" : n ? String(n) : "";
     el.hidden = !n;
   });
-  const label = { dms: "unread conversations", notifications: "unread notifications", communities: "with something new" }[name];
+  const label = { dms: "unread conversations", notifications: "unread notifications", communities: "with something new", friends: "friend requests" }[name];
   $$(`[data-page="${name}"][data-label]`).forEach((el) => {
     el.setAttribute("aria-label", n ? `${el.dataset.label}, ${n} ${label}` : el.dataset.label);
   });
 }
 
 const conversationId = (a, b) => [a, b].sort().join("_");
-const otherMemberId = (c) => c.members.find((m) => m !== me.id);
+const isGroupChat = (c) => c?.group === true;
+// One to one: the other person. (A group has no single other person.)
+const otherMemberId = (c) => (isGroupChat(c) ? "" : c.members.find((m) => m !== me.id));
 function isUnread(c) {
   if (!c.lastMessage || c.lastMessage.senderId === me.id) return false;
   const read = c.readAt?.[me.id];
   return !read || toDate(read) < toDate(c.updatedAt);
 }
 
-const updateMessageBadge = () => setBadge("dms", conversations.filter((c) => isUnread(c) && !isHidden(otherMemberId(c))).length);
+// A conversation waiting for me to accept it. Those sit under Requests and don't count as unread.
+const isRequest = (c) => c.pending === me.id;
+const updateMessageBadge = () => setBadge("dms",
+  conversations.filter((c) => isUnread(c) && !isRequest(c) && (isGroupChat(c) ? !isHidden(c.lastMessage.senderId) : !isHidden(otherMemberId(c)))).length
+  + groupInvites.filter((i) => !blocked.has(i.from)).length);
+
+// The conversation on screen, if the window has focus: no sound for what you're already reading.
+const watching = (cid) => document.hasFocus() && openThread?.cid === cid && !!$("#dm-messages");
 
 function startGlobalListeners() {
   stopListeners(true);
   const { collection, query, where, orderBy, limit, onSnapshot, db } = fb;
+  const heard = { notes: {}, asks: {}, invites: {}, follows: {} };
+  const lastSaid = new Map(); // conversation id -> when its latest message was sent, as last heard
+  let convosPrimed = false;
   // Unread notifications count.
   globalUnsubs.push(onSnapshot(
     query(collection(db, "notifications"), where("recipientId", "==", me.id), where("read", "==", false), limit(100)),
-    (snap) => setBadge("notifications", snap.docs.filter((d) => !isHidden(d.data().actorId)).length),
+    (snap) => {
+      const shown = snap.docs.filter((d) => !isHidden(d.data().actorId));
+      setBadge("notifications", shown.length);
+      if (newArrivals(heard.notes, shown.map((d) => d.id))) chime("notice");
+    },
     (e) => console.error(e)
   ));
   // Conversations (for the DM list and its unread count).
@@ -519,9 +703,85 @@ function startGlobalListeners() {
     async (snap) => {
       conversations = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
       updateMessageBadge();
-      await loadProfiles(conversations.map(otherMemberId)).catch(console.error);
+      // A sound for a new message from someone else, unless it's muted or already on screen.
+      let ring = "";
+      conversations.forEach((c) => {
+        const last = c.lastMessage;
+        const at = last ? toDate(last.at).getTime() : 0;
+        if (convosPrimed && last && last.senderId !== me.id && at > (lastSaid.get(c.id) || 0)
+          && !isHidden(last.senderId) && !watching(c.id)) ring = isRequest(c) ? ring || "notice" : "message";
+        lastSaid.set(c.id, Math.max(at, lastSaid.get(c.id) || 0));
+      });
+      convosPrimed = true;
+      if (ring) chime(ring);
+      await loadProfiles(conversations.flatMap((c) => (isGroupChat(c) ? c.members : [otherMemberId(c)]))).catch(console.error);
       const list = $("#dm-list");
       if (list) list.innerHTML = conversationListHTML();
+    },
+    (e) => console.error(e)
+  ));
+  // Invitations to group conversations.
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "groupInvites"), where("to", "==", me.id), limit(50)),
+    async (snap) => {
+      groupInvites = safeDocs(snap).map((d) => ({ id: d.id, ...d.data() })).filter((i) => SAFE_ID.test(i.cid));
+      updateMessageBadge();
+      if (newArrivals(heard.invites, groupInvites.filter((i) => !blocked.has(i.from)).map((i) => i.id))) chime("notice");
+      await loadProfiles(groupInvites.map((i) => i.from)).catch(console.error);
+      const list = $("#dm-list");
+      if (list) list.innerHTML = conversationListHTML();
+    },
+    (e) => console.error(e)
+  ));
+  // People asking to follow me, if my account is private.
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "followRequests"), where("to", "==", me.id), limit(200)),
+    (snap) => {
+      followAsks = new Set(snap.docs.map((d) => d.data().from).filter((id) => !blocked.has(id)));
+      if (newArrivals(heard.follows, [...followAsks])) chime("notice");
+      if (currentRoute().section === "notifications" && !$("dialog[open]")) renderPage(window.scrollY);
+    },
+    (e) => console.error(e)
+  ));
+  // My own follow requests: one that's approved or declined disappears here.
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "followRequests"), where("from", "==", me.id), limit(200)),
+    (snap) => { followAsked = new Set(snap.docs.map((d) => d.data().to)); },
+    (e) => console.error(e)
+  ));
+  // People asking to be my friend (the Friends badge).
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "friendRequests"), where("to", "==", me.id), limit(200)),
+    (snap) => {
+      friendsIn = new Set(snap.docs.map((d) => d.data().from).filter((id) => !blocked.has(id)));
+      setBadge("friends", friendsIn.size);
+      if (newArrivals(heard.asks, [...friendsIn])) chime("notice");
+      if (currentRoute().section === "friends" && !$("dialog[open]")) renderPage(window.scrollY);
+    },
+    (e) => console.error(e)
+  ));
+  // My friendships, live: someone accepting my request (or unfriending me) changes who I
+  // can message and where I can reply, so the page shouldn't wait for a reload to know.
+  const busy = () => $("dialog[open]") || document.activeElement?.matches?.("textarea, input");
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "friends"), where("members", "array-contains", me.id)),
+    (snap) => {
+      const now = new Set(snap.docs.map((d) => d.data().members.find((m) => m !== me.id)));
+      const changed = now.size !== friends.size || [...now].some((id) => !friends.has(id));
+      friends = now;
+      now.forEach((id) => friendsOut.delete(id));
+      if (changed && !busy()) renderPage(window.scrollY);
+    },
+    (e) => console.error(e)
+  ));
+  // My own requests, live: one that's declined disappears here.
+  globalUnsubs.push(onSnapshot(
+    query(collection(db, "friendRequests"), where("from", "==", me.id), limit(200)),
+    (snap) => {
+      const now = new Set(snap.docs.map((d) => d.data().to));
+      const changed = now.size !== friendsOut.size || [...now].some((id) => !friendsOut.has(id));
+      friendsOut = now;
+      if (changed && currentRoute().section === "friends" && !busy()) renderPage(window.scrollY);
     },
     (e) => console.error(e)
   ));
@@ -636,6 +896,7 @@ async function signUp(email, password, err) {
   const displayName = $("#auth-name").value.trim();
   const username = $("#auth-username").value.trim();
   if (!displayName) return err("Add a name people will know you by.");
+  if (RESERVED_NAME_RE.test(displayName.toLowerCase())) return err("Names that sound like RUNE's staff (admin, moderator, official, support and so on) are set aside. Try another.");
   if (!USERNAME_RE.test(username)) return err("Usernames are 3 to 20 lowercase letters, numbers or underscores.");
   if (RESERVED_RE.test(username)) return err("That username is set aside. Try another.");
   if (password.length < 8) return err("Make your password at least 8 characters.");
@@ -839,7 +1100,7 @@ function renderSideChannels() {
 
 /* ─── Right rail (wide screens only) ──────────────────────────────────── */
 const railQuery = matchMedia("(min-width: 1200px)");
-const RAIL_SECTIONS = ["home", "c", "u", "p", "t", "saved", "notifications", "settings"];
+const RAIL_SECTIONS = ["home", "c", "u", "p", "t", "saved", "notifications", "settings", "friends"];
 let suggestedPeople = null; // newest members, fetched once per session
 let pendingSearch = "";     // a search typed in the rail, picked up by Explore
 
@@ -860,13 +1121,13 @@ async function renderRail(section) {
   }
   const people = suggestedPeople.filter((p) => p.id !== me.id && !following.has(p.id) && !isHidden(p.id)).slice(0, 4);
   const chans = channels.filter((c) => !joined.has(c.id)).sort((a, b) => b.members - a.members).slice(0, 4);
-  $("#rail").innerHTML = `<form class="search-field" id="rail-search" role="search">${icon("search")}<input type="search" placeholder="Look for something" aria-label="Search people, channels and recent posts"></form>
+  $("#rail").innerHTML = `<form class="search-field" id="rail-search" role="search">${icon("search")}<input type="search" placeholder="Look for something" aria-label="Search people, channels and posts"></form>
     ${people.length ? `<section><h2>Just arrived</h2>${people.map((p) => personRow(p)).join("")}</section>` : ""}
     ${chans.length ? `<section><h2>Channels you haven't joined</h2>${chans.map((c) => channelRow(c, "div", false)).join("")}</section>` : ""}`;
 }
 railQuery.addEventListener("change", () => me && renderRail(currentRoute().section));
 
-const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", communities: "/communities", dms: "/dms", saved: "/saved", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
+const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", communities: "/communities", dms: "/dms", friends: "/friends", saved: "/saved", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
 
 $$("#app [data-page]").forEach((btn) =>
   btn.addEventListener("click", (e) => {
@@ -909,7 +1170,7 @@ async function renderPage(restoreTo = 0) {
   });
   renderSideChannels();
   renderRail(section);
-  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", communities: "Communities", join: "An invitation", dms: "Messages", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
+  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", communities: "Communities", join: "An invitation", dms: "Messages", friends: "Friends", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
   const channelName = section === "c" && channels.find((c) => c.id === arg)?.name;
   document.title = `${section === "u" && arg ? "@" + arg : section === "t" && arg ? "#" + arg : channelName || titles[section] || "Nothing here"} on RUNE`;
   $("#layout").classList.toggle("thread", !!(section === "dms" ? arg : section === "communities" && sub));
@@ -920,7 +1181,7 @@ async function renderPage(restoreTo = 0) {
   const slow = setTimeout(() => { if (token === renderToken) $("#page-content").innerHTML = skeleton(section, arg); }, 180);
   const pages = {
     home: renderHome, explore: renderExplore, channels: renderChannels, c: () => renderChannel(arg),
-    u: () => (sub === "followers" || sub === "following" ? renderPeople(arg, sub) : renderProfile(arg)), t: () => renderTag(arg), saved: renderSaved, p: () => renderPost(arg), live: renderLive, clips: () => renderClips(arg),
+    u: () => (["followers", "following", "friends"].includes(sub) ? renderPeople(arg, sub) : renderProfile(arg)), friends: () => renderFriends(arg), t: () => renderTag(arg), saved: renderSaved, p: () => renderPost(arg), live: renderLive, clips: () => renderClips(arg),
     communities: () => hall.renderCommunities(arg, sub), join: () => hall.renderJoin(arg),
     dms: () => renderDMs(arg), notifications: renderNotifications, settings: renderSettings, moderation: () => renderModeration(arg)
   };
@@ -951,21 +1212,30 @@ async function renderPage(restoreTo = 0) {
 }
 
 /* ─── Posts ───────────────────────────────────────────────────────────── */
+// Post queries only ask for public posts, unless they're for one person whose
+// private posts I can see (mine, or someone I follow). The rules refuse a
+// query that could return a post I can't see, so this isn't optional.
+const publicOnly = () => fb.where("private", "==", false);
+const seesAllOf = (uid) => uid === me.id || following.has(uid) || isModerator;
+function byAuthor(uid, ...more) {
+  const filters = [fb.where("authorId", "==", uid), ...more];
+  filters.open = seesAllOf(uid);
+  return filters;
+}
 async function queryPosts(filters = [], max = FEED_LIMIT, after = null) {
   const { collection, query, orderBy, startAfter, limit, getDocs, db } = fb;
-  const snap = await getDocs(query(collection(db, "posts"), ...filters, orderBy("createdAt", "desc"), ...(after ? [startAfter(after)] : []), limit(max)));
-  return snap.docs.map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
+  const snap = await getDocs(query(collection(db, "posts"), ...filters, ...(filters.open ? [] : [publicOnly()]), orderBy("createdAt", "desc"), ...(after ? [startAfter(after)] : []), limit(max)));
+  return safeDocs(snap).map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
 }
 
-// Posts by id, in the order asked for. Any that have been deleted are left out.
+// Posts by id, in the order asked for. Any that have been deleted, or that are
+// private to people I don't follow, are left out.
 async function postsById(ids) {
-  const { collection, query, where, getDocs, documentId, db } = fb;
-  const found = new Map();
-  for (let i = 0; i < ids.length; i += 30) {
-    const snap = await getDocs(query(collection(db, "posts"), where(documentId(), "in", ids.slice(i, i + 30))));
-    snap.forEach((d) => found.set(d.id, { id: d.id, ...d.data(), created: toDate(d.data().createdAt) }));
-  }
-  return ids.map((id) => found.get(id)).filter(Boolean);
+  const { doc, getDoc, db } = fb;
+  const found = await Promise.all(ids.filter((id) => SAFE_ID.test(id)).map((id) => getDoc(doc(db, "posts", id)).then(
+    (d) => (d.exists() ? { id: d.id, ...d.data(), created: toDate(d.data().createdAt) } : null),
+    (e) => { if (e.code !== "permission-denied") console.error(e); return null; })));
+  return found.filter(Boolean);
 }
 
 // Adds "liked by me" and loads the posts they quote, and author profiles (for current names and pictures).
@@ -982,8 +1252,15 @@ async function decoratePosts(posts) {
     quotes.forEach((id) => quoted.set(id, null));
     (await postsById(quotes)).forEach((q) => quoted.set(q.id, q));
   }
+  // Which polls I've voted in (votes are private, so only my own can be read).
+  const polls = posts.filter((p) => p.kind === "poll").map((p) => p.id);
+  const votes = new Map();
+  for (let i = 0; i < polls.length; i += 30) {
+    const snap = await getDocs(query(collection(db, "votes"), where("uid", "==", me.id), where("postId", "in", polls.slice(i, i + 30))));
+    snap.forEach((v) => votes.set(v.data().postId, v.data().choice));
+  }
   await loadProfiles(posts.flatMap((p) => [p.authorId, quoted.get(p.quoteId)?.authorId]));
-  return posts.map((p) => ({ ...p, liked: liked.has(p.id) }));
+  return posts.map((p) => ({ ...p, liked: liked.has(p.id), myVote: votes.get(p.id) || "" }));
 }
 
 // Runs one or more post queries, merges them newest first, returns null on failure.
@@ -1097,6 +1374,37 @@ function quoteHTML(id, link = true) {
 }
 
 const saveLabel = (on) => (on ? "Remove from saved" : "Save");
+
+// A poll: buttons until you've voted, then how it stands. Its author sees the counts from the start.
+function pollHTML(p) {
+  if (p.kind !== "poll" || !Array.isArray(p.poll?.options)) return "";
+  const options = p.poll.options.slice(0, POLL_KEYS.length);
+  const counts = options.map((_, i) => Math.max(0, Number(p.poll.counts?.[POLL_KEYS[i]]) || 0));
+  const total = counts.reduce((a, b) => a + b, 0);
+  const results = !!p.myVote || p.authorId === me.id;
+  return `<div class="poll${results ? " results" : ""}" role="group" aria-label="Poll">${options.map((o, i) => {
+    const k = POLL_KEYS[i], pct = total ? Math.round((counts[i] / total) * 100) : 0;
+    return results
+      ? `<div class="poll-row${p.myVote === k ? " mine" : ""}"><span class="poll-bar" style="width:${pct}%"></span><span class="poll-label">${escapeHTML(String(o))}</span><span class="poll-pct">${pct}%</span></div>`
+      : `<button class="poll-option" data-vote="${p.id}/${k}">${escapeHTML(String(o))}</button>`;
+  }).join("")}<p class="poll-total">${plural(total, "vote")}${p.myVote ? ", including yours" : ""}</p></div>`;
+}
+
+// Who can reply to a post, as far as this browser can tell. The rules decide.
+const replySetting = (p) => (Object.hasOwn(REPLY_SETTINGS, p.replies || "all") ? p.replies || "all" : "all");
+function mayReply(p) {
+  const who = replySetting(p);
+  return who === "all" || p.authorId === me.id || who === "following" || (who === "friends" && friends.has(p.authorId));
+}
+function replyLimitText(p) {
+  const who = replySetting(p);
+  if (who === "all") return "";
+  const name = authorOf(p).username, self = p.authorId === me.id;
+  return { following: self ? "Only people you follow can reply." : `Only people @${name} follows can reply.`,
+    friends: self ? "Only your friends can reply." : `Only @${name}'s friends can reply.`,
+    none: self ? "Only you can reply." : "Replies are turned off." }[who];
+}
+const replyLimitNote = (p) => (replySetting(p) === "all" ? "" : `<p class="reply-limit">${icon("reply")}${escapeHTML(replyLimitText(p))}</p>`);
 // full: show the whole text (a post's own page). media: false when the page shows the clip itself.
 // The strip at the left is the channel: its colour, with its mark cut into it.
 function postHTML(p, { full = false, media = true } = {}) {
@@ -1122,21 +1430,23 @@ function postHTML(p, { full = false, media = true } = {}) {
       ${text ? `<div class="post-content${long && !full ? " clamped" : ""}">${richText(text)}</div>` : ""}
       ${long && !full ? `<button class="text-button read-more" data-expand="${p.id}">Read the rest</button>` : ""}
       ${media ? mediaHTML(p) : ""}
+      ${pollHTML(p)}
       ${quoteHTML(p.quoteId)}
       <div class="post-actions">
         <button class="post-action like${p.liked ? " liked" : ""}" data-like="${p.id}" data-count="${p.likeCount}" aria-pressed="${p.liked}" aria-label="${plural(p.likeCount, "like")}" title="Like">${icon("heart")}<span>${p.likeCount || ""}</span></button>
         <button class="post-action" data-comment-toggle="${p.id}" data-count="${p.commentCount}" aria-expanded="false" aria-label="${plural(p.commentCount, "reply", "replies")}" title="Replies">${icon("reply")}<span>${p.commentCount || ""}</span></button>
-        <button class="post-action" data-quote="${p.id}" aria-label="Quote this post" title="Quote">${icon("quote")}</button>
+        ${p.private ? `<span class="post-action private-mark" title="Only ${p.authorId === me.id ? "your" : "their"} followers can see this">${icon("lock")}<span class="visually-hidden">Followers only</span></span>` : `<button class="post-action" data-quote="${p.id}" aria-label="Quote this post" title="Quote">${icon("quote")}</button>`}
         <button class="post-action save${isSaved ? " saved" : ""}" data-save="${p.id}" aria-pressed="${isSaved}" aria-label="${saveLabel(isSaved)}" title="${saveLabel(isSaved)}">${icon("saved")}</button>
         <button class="post-action more" data-menu="post/${p.id}" aria-haspopup="menu" aria-label="More for this post" title="More">${icon("more")}</button>
       </div>
       <div class="comment-area hidden" id="comments-${p.id}">
         <div class="comment-list"></div>
-        <form class="comment-form" data-comment="${p.id}">
+        ${replyLimitNote(p)}
+        ${mayReply(p) ? `<form class="comment-form" data-comment="${p.id}">
           ${avatar(me, "sm")}
           <input placeholder="Say something back" maxlength="1000" required aria-label="Write a reply">
           <button class="subtle-button" type="submit">Reply</button>
-        </form>
+        </form>` : ""}
       </div>
     </div>
   </article>`;
@@ -1260,16 +1570,23 @@ function composerHTML({ channelId, clipsOnly }) {
       <button type="button" class="icon-button" data-close-dialog aria-label="Close" title="Close">${icon("close")}</button>
     </header>
     <div class="composer-body">
-      <label class="channel-pick">Post in <select id="post-channel">${channels
-        .map((c) => `<option value="${escapeHTML(c.id)}" ${c.id === selected ? "selected" : ""}>${escapeHTML(c.name)}</option>`)
-        .join("")}</select></label>
+      <div class="composer-picks">
+        <label class="channel-pick">Post in <select id="post-channel">${channels
+          .map((c) => `<option value="${escapeHTML(c.id)}" ${c.id === selected ? "selected" : ""}>${escapeHTML(c.name)}</option>`)
+          .join("")}</select></label>
+        <label class="channel-pick">Replies from <select id="post-replies">${Object.entries(REPLY_SETTINGS).map(([v, label]) => `<option value="${v}">${label}</option>`).join("")}</select></label>
+      </div>
       <textarea id="post-text" placeholder="${clipsOnly ? "Anything to say about it? (optional)" : "Put something into words"}" maxlength="5000" rows="4" aria-label="Write a post"></textarea>
       <div class="composer-media" id="composer-media" hidden></div>
+      <fieldset class="composer-poll" id="composer-poll" hidden><legend>Poll <span class="muted">(the words above are the question)</span></legend>
+        ${POLL_KEYS.map((k, i) => `<input class="poll-input" data-poll-choice="${k}" maxlength="80" placeholder="Choice ${i + 1}${i > 1 ? " (optional)" : ""}" aria-label="Choice ${i + 1}">`).join("")}
+      </fieldset>
       <div class="composer-quote" id="composer-quote" hidden></div>
       <p class="composer-error" id="composer-error" role="alert"></p>
     </div>
     <footer class="composer-footer">
       ${attach}
+      ${clipsOnly ? "" : `<button type="button" class="attach-button" data-poll-toggle aria-pressed="false">${icon("poll")}<span>Poll</span></button>`}
       <span class="composer-hint" id="char-count"></span>
       <button class="primary" type="submit" title="Ctrl + Enter">Publish</button>
     </footer>
@@ -1437,6 +1754,7 @@ async function addMedia(files) {
   try {
     if (!files.length) return;
     const [kind] = sorts;
+    if ($("#composer-poll") && !$("#composer-poll").hidden) throw new Error("A poll can't have photos or files as well.");
     if (clipsOnly && kind !== "video") throw new Error("Choose a video first.");
     if (sorts.size > 1) throw new Error("A post holds photos, one video, or files. Pick one sort.");
     const keep = kind !== "video" && pendingMedia[0]?.kind === kind ? pendingMedia : [];
@@ -1709,7 +2027,11 @@ async function renderHome() {
   if (!isFollowing) posts = await fetchPosts();
   else if (!nothingFollowed) {
     const sets = [];
-    const people = [...following];
+    await loadProfiles([...following]).catch(console.error);
+    // Private accounts one at a time (so their followers-only posts come too), everyone else in groups of 30.
+    const shut = [...following].filter((id) => profiles.get(id)?.private).slice(0, 30);
+    const people = [...following].filter((id) => !shut.includes(id));
+    shut.forEach((id) => sets.push(byAuthor(id)));
     for (let i = 0; i < people.length; i += 30) sets.push([fb.where("authorId", "in", people.slice(i, i + 30))]);
     if (joined.size) sets.push([fb.where("channelId", "in", [...joined])]);
     posts = await fetchPosts(sets);
@@ -1734,7 +2056,7 @@ function watchForNew(posts, token) {
   if (!posts?.length) return;
   const { collection, query, where, orderBy, limit, onSnapshot, db } = fb;
   pageUnsubs.push(onSnapshot(
-    query(collection(db, "posts"), where("createdAt", ">", posts[0].createdAt), orderBy("createdAt", "desc"), limit(20)),
+    query(collection(db, "posts"), where("private", "==", false), where("createdAt", ">", posts[0].createdAt), orderBy("createdAt", "desc"), limit(20)),
     (snap) => {
       const btn = $("#new-posts");
       if (token !== renderToken || !btn) return;
@@ -1771,7 +2093,7 @@ async function renderExplore() {
 
   return {
     html: `${pageHead("Explore", "See what's circulating.")}
-    <label class="search-field">${icon("search")}<input id="explore-search" type="search" value="${escapeHTML(search)}" placeholder="A name, a channel, a half-remembered phrase" aria-label="Search people, channels and recent posts"></label>
+    <label class="search-field">${icon("search")}<input id="explore-search" type="search" value="${escapeHTML(search)}" placeholder="A name, a channel, a half-remembered phrase" aria-label="Search people, channels and posts"></label>
     <div id="explore-default">
       <nav class="channel-strip" aria-label="Channels">${channels.map((c) => `<a href="#/c/${c.id}">${channelTile(c)}<span>${escapeHTML(c.name)}</span></a>`).join("")}</nav>
       ${tagStrip(posts || [])}
@@ -1880,10 +2202,16 @@ function wallHTML() {
   return `${chips}<div class="wall">${tiles.join("")}</div>`;
 }
 
+// Following, waiting on a private account's answer, or neither.
+function followLabel(person) {
+  if (following.has(person.id)) return "Following";
+  if (followAsked.has(person.id)) return "Requested";
+  return person.private ? "Ask to follow" : "Follow";
+}
 function followButton(person) {
   if (person.id === me.id) return "";
-  const on = following.has(person.id);
-  return `<button class="outline-button follow-button ${on ? "is-joined" : ""}" data-follow="${person.id}" aria-pressed="${on}">${on ? "Following" : "Follow"}</button>`;
+  const on = following.has(person.id) || followAsked.has(person.id);
+  return `<button class="outline-button follow-button ${on ? "is-joined" : ""}" data-follow="${person.id}" aria-pressed="${on}">${followLabel(person)}</button>`;
 }
 
 function personRow(p, withBio = false, extra = "") {
@@ -1912,6 +2240,19 @@ async function runExploreSearch(q) {
     return (p.body + " " + a.displayName + " " + a.username).toLowerCase().includes(ql);
   });
 
+  // Every post, however old, by its words: the index finds posts with the longest
+  // word, and the rest are checked here. Posts from before the index existed
+  // are found among the recent ones above until an admin runs Upkeep.
+  const terms = q.startsWith("@") ? [] : wordsIn(q);
+  const searchWords = terms.length ? (async () => {
+    const { collection, query, where, orderBy, limit, getDocs, db } = fb;
+    const longest = [...terms].sort((a, b) => b.length - a.length)[0];
+    const snap = await getDocs(query(collection(db, "posts"), where("words", "array-contains", longest), where("private", "==", false), orderBy("createdAt", "desc"), limit(60)));
+    const found = safeDocs(snap).map((d) => ({ id: d.id, ...d.data(), created: toDate(d.data().createdAt) }))
+      .filter((p) => !isHidden(p.authorId) && terms.every((t) => p.words?.includes(t)));
+    return decoratePosts(found);
+  })().catch((e) => { console.error(e); return []; }) : [];
+
   // People: usernames starting with the search text.
   const handle = ql.replace(/^@/, "").replace(/[^a-z0-9_]/g, "");
   let people = [];
@@ -1924,16 +2265,20 @@ async function runExploreSearch(q) {
       console.error(e);
     }
   }
+  const indexed = await searchWords;
+  const seen = new Set(hits.map((p) => p.id));
+  indexed.forEach((p) => !seen.has(p.id) && hits.push(p));
+  hits.sort((a, b) => b.created - a.created);
   if (token !== searchToken || !target.isConnected) return; // a newer search replaced this one
   people.forEach((p) => p.id !== me.id && profiles.set(p.id, p));
   const tag = /^#?([\p{L}\p{N}_]{2,30})$/u.exec(q)?.[1].toLowerCase();
   const tagLink = tag ? `<p class="tag-jump"><a class="text-button" href="#/t/${encodeURIComponent(tag)}">See every post tagged #${escapeHTML(tag)}</a></p>` : "";
   const section = (title, body) => `<section class="explore-section"><h2 class="section-title">${title}</h2>${body}</section>`;
   target.innerHTML = !people.length && !chans.length && !hits.length
-    ? empty(`No sign of “${escapeHTML(q)}”`, `Search looks through usernames, channels and the last ${SEARCH_WINDOW} posts. Tags reach further back.`, "photography", tagLink)
+    ? empty(`No sign of “${escapeHTML(q)}”`, "Search looks through usernames, channels, and the words of every public post. Try fewer words, or a different spelling.", "photography", tagLink)
     : `${tagLink}${people.length ? section("People", `<div class="people-grid">${people.map((p) => personRow(p, true)).join("")}</div>`) : ""}
        ${chans.length ? section("Channels", `<ul class="channel-list">${chans.map((c) => channelRow(c)).join("")}</ul>`) : ""}
-       ${hits.length ? section("Recent posts", `<div class="post-list">${hits.map((p) => postHTML(p)).join("")}</div>`) : ""}`;
+       ${hits.length ? section("Posts", `<div class="post-list">${hits.map((p) => postHTML(p)).join("")}</div>`) : ""}`;
   $("#explore-default").hidden = true;
   target.hidden = false;
 }
@@ -1989,17 +2334,18 @@ async function renderPeople(username, which) {
   if (!person) return empty("Nobody by that name", `There's no @${escapeHTML(username || "")} on RUNE.`);
   const { collection, query, where, limit, getDocs, db } = fb;
   const isFollowers = which === "followers";
-  const snap = await getDocs(query(collection(db, "follows"), where(isFollowers ? "followingId" : "followerId", "==", person.id), limit(200)));
-  const ids = snap.docs.map((d) => d.data()[isFollowers ? "followerId" : "followingId"]);
+  const ids = which === "friends"
+    ? (await getDocs(query(collection(db, "friends"), where("members", "array-contains", person.id), limit(500)))).docs.map((d) => d.data().members.find((m) => m !== person.id))
+    : (await getDocs(query(collection(db, "follows"), where(isFollowers ? "followingId" : "followerId", "==", person.id), limit(200)))).docs.map((d) => d.data()[isFollowers ? "followerId" : "followingId"]);
   await loadProfiles(ids);
   const people = ids.map((id) => profiles.get(id)).filter((p) => p && !blocked.has(p.id));
   const self = person.id === me.id;
   const name = escapeHTML(person.displayName);
   return `<a class="back-link" href="#/u/${encodeURIComponent(person.username)}">${icon("back")}${self ? "Your profile" : name}</a>
-    ${pageHead(isFollowers ? (self ? "Your followers" : `Who follows ${name}`) : self ? "Who you follow" : `Who ${name} follows`, "")}
+    ${pageHead(which === "friends" ? (self ? "Your friends" : `${name}'s friends`) : isFollowers ? (self ? "Your followers" : `Who follows ${name}`) : self ? "Who you follow" : `Who ${name} follows`, "")}
     ${people.length
       ? `<div class="people-list">${people.map((p) => personRow(p, true, self && isFollowers ? `<button class="text-button" data-drop-follower="${p.id}">Remove</button>` : "")).join("")}</div>`
-      : empty("Nobody yet", isFollowers ? "Followers are listed here." : "People worth following are in Explore.")}`;
+      : empty("Nobody yet", which === "friends" ? "Friends are listed here." : isFollowers ? "Followers are listed here." : "People worth following are in Explore.")}`;
 }
 
 async function dropFollower(btn) {
@@ -2016,7 +2362,8 @@ async function dropFollower(btn) {
 // What someone has said under other people's posts.
 async function repliesHTML(person, self) {
   const { collectionGroup, query, where, orderBy, limit, getDocs, db } = fb;
-  const snap = await getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", person.id), orderBy("createdAt", "desc"), limit(50)));
+  // Someone else's replies: only the public ones (others are under the posts they answer).
+  const snap = await getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", person.id), ...(self || isModerator ? [] : [where("private", "==", false)]), orderBy("createdAt", "desc"), limit(50)));
   const replies = snap.docs.map((d) => ({ id: d.id, postId: d.ref.parent.parent.id, ...d.data() }));
   const posts = new Map((await postsById([...new Set(replies.map((c) => c.postId))])).map((p) => [p.id, p]));
   await loadProfiles([...posts.values()].map((p) => p.authorId));
@@ -2035,7 +2382,7 @@ async function repliesHTML(person, self) {
 
 // The pinned post comes first, and isn't repeated further down.
 async function profilePosts(person) {
-  const posts = await fetchPosts([[fb.where("authorId", "==", person.id)]], FEED_LIMIT, { everyone: true });
+  const posts = await fetchPosts([byAuthor(person.id)], FEED_LIMIT, { everyone: true });
   const pin = posts && person.pinned ? (await postsById([person.pinned])).find((p) => p.authorId === person.id) : null;
   if (!pin) return posts;
   const without = (list) => {
@@ -2067,20 +2414,26 @@ async function renderProfile(username) {
   const { collection, query, where, getDocs, getCountFromServer, db } = fb;
   const follows = collection(db, "follows");
   const self = person.id === me.id;
-  const [followers, followingCount, memberships, followsMe] = await Promise.all([
+  const [followers, followingCount, friendCount, memberships, followsMe] = await Promise.all([
     getCountFromServer(query(follows, where("followingId", "==", person.id))),
     getCountFromServer(query(follows, where("followerId", "==", person.id))),
+    getCountFromServer(query(collection(db, "friends"), where("members", "array-contains", person.id))),
     getDocs(query(collection(db, "channelMembers"), where("uid", "==", person.id))),
     self ? null : fb.getDoc(fb.doc(db, "follows", `${person.id}_${me.id}`))
   ]);
   const isBlocked = blocked.has(person.id);
-  const canMessage = !self && !isBlocked && (followsMe?.exists() || conversations.some((c) => c.members.includes(person.id)));
+  const canMessage = !self && !isBlocked && (conversations.some((c) => !isGroupChat(c) && c.members.includes(person.id)) || mayStartWith(person, followsMe?.exists()));
   const joinedHere = memberships.docs.map((d) => channels.find((c) => c.id === d.data().channelId)).filter(Boolean);
   const since = person.createdAt ? toDate(person.createdAt).toLocaleDateString(undefined, { month: "long", year: "numeric" }) : "";
 
   let body;
+  const locked = person.private && !self && !following.has(person.id) && !isModerator;
   if (isBlocked) {
     body = empty(`You've blocked @${escapeHTML(person.username)}`, "Their posts are hidden, and they can't reply, message, follow or like.", "", `<button class="outline-button" data-safety="unblock/${person.id}">Unblock</button>`);
+  } else if (locked && profileTab !== "channels") {
+    body = empty("This account is private", followAsked.has(person.id)
+      ? `You've asked to follow @${escapeHTML(person.username)}. Their posts show up here if they say yes.`
+      : `Only the people @${escapeHTML(person.username)} approves can see their posts and replies.`, "lock");
   } else if (profileTab === "channels") {
     body = joinedHere.length
       ? `<ul class="channel-list">${joinedHere.map((c) => channelRow(c)).join("")}</ul>`
@@ -2088,7 +2441,7 @@ async function renderProfile(username) {
   } else if (profileTab === "replies") {
     body = await repliesHTML(person, self);
   } else if (profileTab === "media") {
-    const posts = await fetchPosts([[where("authorId", "==", person.id), where("kind", "in", ["photo", "clip"])]], FEED_LIMIT, { everyone: true });
+    const posts = await fetchPosts([byAuthor(person.id, where("kind", "in", ["photo", "clip"]))], FEED_LIMIT, { everyone: true });
     body = postList(posts, "No photos or clips yet", "");
   } else {
     const posts = await profilePosts(person);
@@ -2100,20 +2453,21 @@ async function renderProfile(username) {
     <div class="profile-cover dye-${personDye(person)}" aria-hidden="true">${mark(joinedHere[0]?.id)}</div>
     ${avatar(person, "xl")}
     <div class="profile-info">
-      <h1>${escapeHTML(person.displayName)}</h1>
+      <h1>${escapeHTML(person.displayName)}${person.private ? `<span class="lock-mark" title="Private account">${icon("lock")}<span class="visually-hidden"> (private account)</span></span>` : ""}${ADMINS.includes(person.id) ? `<span class="staff-badge" title="Runs RUNE">${icon("shield")}Admin</span>` : ""}</h1>
       <p class="handle">@${escapeHTML(person.username)}</p>
       ${person.bio ? `<p class="bio">${richText(person.bio)}</p>` : self ? `<p class="bio muted">Nothing about you yet. <a class="text-button" href="#/settings">Add a line</a></p>` : ""}
       <div class="profile-facts">
         ${website}
         ${since ? `<span class="profile-fact">${icon("calendar")}Joined ${since}</span>` : ""}
       </div>
-      <p class="profile-counts"><a href="#/u/${encodeURIComponent(person.username)}/followers"><strong id="follower-count" data-count="${followers.data().count}">${followers.data().count}</strong> ${followers.data().count === 1 ? "follower" : "followers"}</a><a href="#/u/${encodeURIComponent(person.username)}/following"><strong>${followingCount.data().count}</strong> following</a>${followsMe?.exists() ? `<span class="follows-you">Follows you</span>` : ""}</p>
+      <p class="profile-counts"><a href="#/u/${encodeURIComponent(person.username)}/followers"><strong id="follower-count" data-count="${followers.data().count}">${followers.data().count}</strong> ${followers.data().count === 1 ? "follower" : "followers"}</a><a href="#/u/${encodeURIComponent(person.username)}/following"><strong>${followingCount.data().count}</strong> following</a><a href="#/u/${encodeURIComponent(person.username)}/friends"><strong>${friendCount.data().count}</strong> ${friendCount.data().count === 1 ? "friend" : "friends"}</a>${followsMe?.exists() ? `<span class="follows-you">Follows you</span>` : ""}${friends.has(person.id) ? `<span class="follows-you">Friends</span>` : ""}</p>
     </div>
     <div class="profile-actions">${self
       ? `<a class="outline-button" href="#/settings">Edit profile</a>`
-      : `${canMessage ? `<a class="outline-button" href="#/dms/${encodeURIComponent(person.username)}">Message</a>` : ""}${isBlocked ? "" : followButton(person)}<button class="outline-button square" data-menu="person/${person.id}" aria-haspopup="menu" aria-label="More for @${escapeHTML(person.username)}" title="More">${icon("more")}</button>`}</div>
+      : `${canMessage ? `<a class="outline-button" href="#/dms/${encodeURIComponent(person.username)}">Message</a>` : ""}${isBlocked ? "" : friendButton(person) + followButton(person)}<button class="outline-button square" data-menu="person/${person.id}" aria-haspopup="menu" aria-label="More for @${escapeHTML(person.username)}" title="More">${icon("more")}</button>`}</div>
   </header>
   ${muted.has(person.id) && !isBlocked ? `<p class="muted-line">You've muted @${escapeHTML(person.username)}. <button class="text-button" data-safety="unmute/${person.id}">Unmute</button></p>` : ""}
+  ${restricted.has(person.id) && !isBlocked ? `<p class="muted-line">You've restricted @${escapeHTML(person.username)}. <button class="text-button" data-safety="unrestrict/${person.id}">Unrestrict</button></p>` : ""}
   <div class="feed-tabs profile-tabs" role="tablist"${isBlocked ? " hidden" : ""}>
     ${[["posts", "Posts"], ["replies", "Replies"], ...(mediaBase ? [["media", "Photos and clips"]] : []), ["channels", "Channels"]].map(([k, label]) => `<button class="feed-tab ${profileTab === k ? "active" : ""}" data-profile-tab="${k}" role="tab" aria-selected="${profileTab === k}">${label}</button>`).join("")}
   </div>
@@ -2126,7 +2480,12 @@ let pendingAvatar = null; // undefined = unchanged, "" = removed, data URL = new
 async function renderSettings() {
   pendingAvatar = undefined;
   const theme = themePref();
-  const [reports] = await Promise.all([myReports().catch((e) => { console.error(e); return null; }), loadProfiles([...blocked, ...muted])]);
+  const [reports, appeal] = await Promise.all([
+    myReports().catch((e) => { console.error(e); return null; }),
+    suspension ? fb.getDoc(fb.doc(fb.db, "appeals", me.id)).then((d) => d.data(), () => null) : null,
+    loadProfiles([...blocked, ...muted, ...restricted, ...followAsks])
+  ]);
+  const dms = Object.hasOwn(DM_SETTINGS, me.dms) ? me.dms : "following";
   return `${pageHead("Settings", "")}
   <section class="settings-section">
     <h2>Appearance</h2>
@@ -2134,6 +2493,14 @@ async function renderSettings() {
       ${[["system", "Match device"], ["light", "Light"], ["dark", "Dark"]].map(([v, label]) => `<label><input type="radio" name="theme" value="${v}" ${theme === v ? "checked" : ""}><span>${label}</span></label>`).join("")}
     </fieldset>
     <label class="check-row"><input type="checkbox" id="shortcuts-toggle" ${shortcutsOn() ? "checked" : ""}><span><strong>Keyboard shortcuts</strong><small>Press ? anywhere to see them.</small></span></label>
+    <label class="check-row"><input type="checkbox" id="sounds-toggle" ${soundsOn() ? "checked" : ""}><span><strong>Sounds</strong><small>A short chime for new messages, notifications and requests, and a ring for calls. On this device only.</small></span></label>
+  </section>
+  <section class="settings-section">
+    <h2>Privacy</h2>
+    <label class="check-row"><input type="checkbox" id="private-toggle" ${me.private ? "checked" : ""}><span><strong>Private account</strong><small>Only your followers see your posts and replies, and you approve each new follower. People who follow you now stay.</small></span></label>
+    <p class="field-hint">Posts keep the privacy they were written with. To change ones you've already written:</p>
+    <p class="link-row"><button class="text-button" data-privacy-all="private">Make all my posts private</button><button class="text-button" data-privacy-all="public">Make all my posts public</button></p>
+    ${me.private ? followAsksHTML() : ""}
   </section>
   <section class="settings-section">
     <h2>Profile</h2>
@@ -2159,28 +2526,42 @@ async function renderSettings() {
   </section>
   <section class="settings-section">
     <h2>Account</h2>
-    ${suspension ? `<div class="suspended-box"><p><strong>Your account is suspended${suspension.until ? ` until ${toDate(suspension.until).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" })}` : ""}.</strong></p><p>Reason given: ${escapeHTML(suspension.reason)}</p><p>You can read, but not post, reply, message, like or follow. <a class="text-button" href="#/contact">Ask for another look</a></p></div>` : ""}
+    ${suspension ? `<div class="suspended-box"><p><strong>Your account is suspended${suspension.until ? ` until ${toDate(suspension.until).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" })}` : ""}.</strong></p><p>Reason given: ${escapeHTML(suspension.reason)}</p><p>You can read, but not post, reply, message, like or follow.</p>
+      ${appeal?.status === "open" ? `<p class="muted">You've asked for another look. A moderator will read it.</p>`
+        : `${appeal?.status === "closed" ? `<p>Your last appeal was answered: ${escapeHTML(appeal.response || "")}</p>` : ""}<button class="outline-button" id="settings-appeal">Ask for another look</button>`}</div>` : ""}
     <dl class="settings-list">
-      <dt>Email</dt><dd>${escapeHTML(me.email)} ${isVerified() ? `<span class="muted">(confirmed)</span>` : `<button class="text-button" data-verify="send">Send the confirmation link again</button>`}</dd>
+      <dt>Email</dt><dd>${escapeHTML(me.email)} ${isVerified() ? `<span class="muted">(confirmed)</span>` : `<button class="text-button" data-verify="send">Send the confirmation link again</button>`} <button class="text-button" id="settings-email">Change</button></dd>
       <dt>Username</dt><dd>@${escapeHTML(me.username)} <span class="muted">(can't be changed)</span></dd>
-      <dt>Password</dt><dd><button class="text-button" id="settings-reset">Email me a link to change it</button></dd>
+      <dt>Password</dt><dd><button class="text-button" id="settings-password">Change it</button> <button class="text-button" id="settings-reset">Email me a link instead</button></dd>
     </dl>
     <button class="outline-button" id="settings-logout">${icon("logout")}Log out</button>
   </section>
   <section class="settings-section">
+    <h2>Messages</h2>
+    <label for="dm-setting">Who can start a conversation with you</label>
+    <select id="dm-setting">${Object.entries(DM_SETTINGS).map(([v, label]) => `<option value="${v}" ${dms === v ? "selected" : ""}>${label}</option>`).join("")}</select>
+    <p class="field-hint">Conversations you already have carry on either way. Messages from people you've restricted always arrive as requests.</p>
+  </section>
+  <section class="settings-section">
     <h2>People and reports</h2>
-    ${safetyList("Blocked", blocked, "unblock", "Unblock", "Nobody. A block stops someone replying, messaging, following or liking.")}
+    ${safetyList("Blocked", blocked, "unblock", "Unblock", "Nobody. A block stops someone replying, messaging, following or liking, and ends any friendship.")}
     ${safetyList("Muted", muted, "unmute", "Unmute", "Nobody. Muting hides someone's posts without telling them.")}
+    ${safetyList("Restricted", restricted, "unrestrict", "Unrestrict", "Nobody. Restricting someone holds back their replies on your posts until you let them through, and sends their messages to your requests. They aren't told.")}
     <h3>Your reports</h3>
-    ${!reports ? `<p class="muted">Your reports didn't load.</p>` : reports.length ? `<ul class="report-mine">${reports.map((x) => `<li><span>${REASONS[x.reason]}<small>${{ user: "A person", post: "A post", comment: "A reply" }[x.targetType]}, ${timeAgo(toDate(x.createdAt))}</small></span><strong>${{ open: "Waiting", actioned: "Acted on", dismissed: "No action" }[x.status]}</strong></li>`).join("")}</ul>` : `<p class="muted">You haven't reported anything.</p>`}
+    ${!reports ? `<p class="muted">Your reports didn't load.</p>` : reports.length ? `<ul class="report-mine">${reports.map((x) => `<li><span>${REASONS[x.reason]}<small>${{ user: "A person", post: "A post", comment: "A reply", message: "A community message", community: "A community", dm: "A direct message" }[x.targetType] || "Something"}, ${timeAgo(toDate(x.createdAt))}</small></span><strong>${{ open: "Waiting", actioned: "Acted on", dismissed: "No action" }[x.status]}</strong></li>`).join("")}</ul>` : `<p class="muted">You haven't reported anything.</p>`}
   </section>
   <section class="settings-section">
     <h2>The fine print</h2>
     <p class="link-row"><a class="text-button" href="#/terms">Terms of Service</a><a class="text-button" href="#/privacy">Privacy Policy</a><a class="text-button" href="#/guidelines">Community Guidelines</a><a class="text-button" href="#/cookies">Cookie Policy</a><a class="text-button" href="#/copyright">Copyright Policy</a></p>
   </section>
   <section class="settings-section">
+    <h2>Your data</h2>
+    <p class="muted">A copy of what RUNE holds about you, as a JSON file: your profile, posts, replies, likes, votes, follows, friends, saved posts, blocks, mutes, restrictions, notifications, direct messages, community messages and reports.</p>
+    <button class="outline-button" data-export-data>${icon("download")}Download your data</button>
+  </section>
+  <section class="settings-section">
     <h2>Delete your account</h2>
-    <p class="muted">Your profile, posts, replies, likes, follows and saved posts are deleted for good. Messages you've sent stay with the people you sent them to.</p>
+    <p class="muted">Your profile, posts, replies, likes, votes, follows, friends and saved posts are deleted for good. Messages you've sent stay with the people you sent them to.</p>
     <button class="outline-button danger" id="settings-delete">${icon("trash")}Delete account</button>
   </section>
   <div id="usage-panel">${usagePanelHTML()}</div>`;
@@ -2226,6 +2607,7 @@ async function saveProfile(form) {
   const bio = $("#edit-bio").value.trim();
   const website = normalizeWebsite($("#edit-website").value);
   if (!displayName) return err("You need a display name.");
+  if (displayName !== me.displayName && RESERVED_NAME_RE.test(displayName.toLowerCase()) && !isAdmin) return err("Names that sound like RUNE's staff (admin, moderator, official, support and so on) are set aside. Try another.");
   if (bio.length > 280) return err("Your bio has room for 280 characters.");
   if (website === null) return err("That web address doesn't look right.");
 
@@ -2249,6 +2631,109 @@ async function saveProfile(form) {
   }
 }
 
+/* ─── Email, password, appeals and your data ──────────────────────────── */
+async function reauthenticate(password) {
+  const user = fb.auth.currentUser;
+  try {
+    await fb.reauthenticateWithCredential(user, fb.EmailAuthProvider.credential(user.email, password));
+  } catch (e) {
+    throw isNetworkError(e) ? e : new Notice(e.code === "auth/too-many-requests" ? AUTH_ERRORS[e.code] : "That isn't your password.");
+  }
+}
+function openChangePassword() {
+  openSheet({
+    title: "Change your password", submit: "Change password",
+    fields: `<label for="old-password">Current password</label><input id="old-password" name="old" type="password" autocomplete="current-password" required>
+      <label for="new-password">New password</label><input id="new-password" name="fresh" type="password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters">`,
+    run: async ({ old, fresh }) => {
+      if (fresh.length < 8) throw new Notice("Make it at least 8 characters.");
+      if (fresh === old) throw new Notice("That's the password you have now.");
+      await reauthenticate(old);
+      try {
+        await fb.updatePassword(fb.auth.currentUser, fresh);
+      } catch (e) {
+        throw e.code === "auth/weak-password" ? new Notice(AUTH_ERRORS[e.code]) : e;
+      }
+      toast("Password changed");
+    }
+  });
+}
+function openChangeEmail() {
+  openSheet({
+    title: "Change your email", submit: "Send the link",
+    intro: "A link goes to the new address. Your email changes once you open it; until then, nothing changes.",
+    fields: `<label for="new-email">New email</label><input id="new-email" name="email" type="email" autocomplete="email" required>
+      <label for="email-password">Password</label><input id="email-password" name="password" type="password" autocomplete="current-password" required>`,
+    run: async ({ email, password }) => {
+      const next = email.trim().toLowerCase();
+      if (!EMAIL_RE.test(next)) throw new Notice("That email address doesn't look right.");
+      if (next === me.email) throw new Notice("That's the address you have now.");
+      await reauthenticate(password);
+      try {
+        await fb.verifyBeforeUpdateEmail(fb.auth.currentUser, next);
+      } catch (e) {
+        throw e.code === "auth/email-already-in-use" ? new Notice("Another account uses that address.") : e.code === "auth/invalid-email" ? new Notice(AUTH_ERRORS[e.code]) : e;
+      }
+      toast(`Sent to ${next}. Open the link to finish.`);
+    }
+  });
+}
+function openAppeal() {
+  openSheet({
+    title: "Ask for another look", submit: "Send",
+    intro: "A moderator who didn't make the decision should read it. Say what happened, and why you think the suspension is wrong.",
+    fields: `<label for="appeal-text" class="visually-hidden">Your appeal</label><textarea id="appeal-text" name="text" rows="6" maxlength="1000" required></textarea>`,
+    run: async ({ text }) => {
+      if (!text.trim()) throw new Notice("Write a line or two first.");
+      await fb.setDoc(fb.doc(fb.db, "appeals", me.id), { text: text.trim(), status: "open", at: fb.serverTimestamp() });
+      toast("Sent. A moderator will read it.");
+      renderPage();
+    }
+  });
+}
+
+// Everything RUNE holds about the signed-in person, as one JSON file.
+async function exportData(btn) {
+  const { collection, collectionGroup, query, where, orderBy, getDocs, getDoc, doc, db } = fb;
+  btn.disabled = true;
+  const label = btn.innerHTML;
+  btn.textContent = "Gathering…";
+  const plain = (v) => (v?.toDate ? v.toDate().toISOString() : Array.isArray(v) ? v.map(plain) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)])) : v);
+  const rows = (snap) => snap.docs.map((d) => ({ id: d.id, ...plain(d.data()) }));
+  const mine = async (col, field) => rows(await getDocs(query(collection(db, col), where(field, "==", me.id))));
+  try {
+    const [profile, posts, replies, likes, votes, following, followers, friendships, asked, askedMe, bookmarks, blocks, mutes, restricts, notes, reports, roomMessages] = await Promise.all([
+      getDoc(doc(db, "users", me.id)).then((d) => plain(d.data())),
+      mine("posts", "authorId"),
+      getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", me.id), orderBy("createdAt", "desc"))).then((snap) => snap.docs.map((d) => ({ id: d.id, postId: d.ref.parent.parent.id, ...plain(d.data()) }))),
+      mine("likes", "uid"), mine("votes", "uid"), mine("follows", "followerId"), mine("follows", "followingId"),
+      getDocs(query(collection(db, "friends"), where("members", "array-contains", me.id))).then(rows),
+      mine("friendRequests", "from"), mine("friendRequests", "to"),
+      mine("bookmarks", "uid"), mine("blocks", "blockerId"), mine("mutes", "muterId"), mine("restricts", "restricterId"),
+      mine("notifications", "recipientId"), mine("reports", "reporterId"),
+      getDocs(query(collectionGroup(db, "messages"), where("authorId", "==", me.id), orderBy("createdAt", "desc"))).then((snap) => snap.docs.map((d) => ({ id: d.id, path: d.ref.path, ...plain(d.data()) })))
+    ]);
+    // Direct messages: every conversation, both sides, since they're yours to read.
+    const convs = rows(await getDocs(query(collection(db, "conversations"), where("members", "array-contains", me.id))));
+    for (const c of convs) c.messages = rows(await getDocs(collection(db, "conversations", c.id, "messages")));
+    const data = { exported: new Date().toISOString(), account: { uid: me.id, email: me.email }, profile, posts, replies, likes, pollVotes: votes, following, followers,
+      friends: friendships, friendRequestsSent: asked, friendRequestsReceived: askedMe, saved: bookmarks, blocked: blocks, muted: mutes, restricted: restricts,
+      notifications: notes, reportsYouMade: reports, communityMessages: roomMessages, conversations: convs };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `rune-${me.username}-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast("Your data is downloading");
+  } catch (e) {
+    fail(e, "That didn't finish. Try again.");
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = label;
+  }
+}
+
 /* ─── Closing an account ──────────────────────────────────────────────── */
 // Everything is deleted as the person themself, under the same rules as any
 // other delete. It can be run again if it stops part way.
@@ -2257,14 +2742,10 @@ async function deleteAccount(password, say) {
   const user = fb.auth.currentUser, uid = me.id;
   const running = hall.owned();
   if (running.length) throw new Notice(`You run ${running.join(" and ")}. Hand ${running.length > 1 ? "them" : "it"} over, or delete ${running.length > 1 ? "them" : "it"}, then come back.`);
-  try {
-    await fb.reauthenticateWithCredential(user, fb.EmailAuthProvider.credential(user.email, password));
-  } catch (e) {
-    throw isNetworkError(e) ? e : new Notice(e.code === "auth/too-many-requests" ? AUTH_ERRORS[e.code] : "That isn't your password.");
-  }
+  await reauthenticate(password);
   try {
     const mine = async (col, field) => (await getDocs(query(collection(db, col), where(field, "==", uid)))).docs;
-    const stillThere = async (postId) => (await getDoc(doc(db, "posts", postId))).exists();
+    const stillThere = (postId) => getDoc(doc(db, "posts", postId)).then((d) => d.exists(), () => false); // or private to me now
     say("Deleting replies…");
     for (const d of (await getDocs(query(collectionGroup(db, "comments"), where("authorId", "==", uid), orderBy("createdAt", "desc")))).docs) {
       const post = d.ref.parent.parent;
@@ -2283,6 +2764,14 @@ async function deleteAccount(password, say) {
       await batch.commit();
       await deleteDoc(doc(db, "notifications", `like_${postId}_${uid}`)).catch(() => {});
     }
+    say("Taking back poll votes…");
+    for (const d of await mine("votes", "uid")) {
+      const { postId, choice } = d.data();
+      const batch = writeBatch(db);
+      batch.delete(d.ref);
+      if (await stillThere(postId)) batch.update(doc(db, "posts", postId), { [`poll.counts.${choice}`]: increment(-1) });
+      await batch.commit();
+    }
     say("Leaving communities…");
     await hall.leaveEverything();
     say("Deleting posts…");
@@ -2291,7 +2780,19 @@ async function deleteAccount(password, say) {
       await deleteMedia(validMedia(d.data()));
     }
     say("Tidying up…");
-    for (const [col, field] of [["follows", "followerId"], ["follows", "followingId"], ["channelMembers", "uid"], ["blocks", "blockerId"], ["mutes", "muterId"], ["bookmarks", "uid"], ["notifications", "recipientId"]]) {
+    for (const d of (await getDocs(query(collection(db, "friends"), where("members", "array-contains", uid)))).docs) await deleteDoc(d.ref);
+    say("Leaving groups…");
+    for (const d of (await getDocs(query(collection(db, "conversations"), where("members", "array-contains", uid)))).docs) {
+      const c = d.data();
+      if (c.group !== true) continue;
+      const rest = c.members.filter((m) => m !== uid);
+      if (!rest.length) await deleteDoc(d.ref);
+      else await fb.updateDoc(d.ref, { members: fb.arrayRemove(uid), ...(c.ownerId === uid && { ownerId: rest[0] }) });
+    }
+    for (const d of (await getDocs(query(collection(db, "followRequests"), where("from", "==", uid)))).docs) await deleteDoc(d.ref);
+    for (const d of (await getDocs(query(collection(db, "followRequests"), where("to", "==", uid)))).docs) await deleteDoc(d.ref);
+    for (const d of (await getDocs(query(collection(db, "groupInvites"), where("to", "==", uid)))).docs) await deleteDoc(d.ref);
+    for (const [col, field] of [["follows", "followerId"], ["follows", "followingId"], ["channelMembers", "uid"], ["blocks", "blockerId"], ["mutes", "muterId"], ["restricts", "restricterId"], ["friendRequests", "from"], ["friendRequests", "to"], ["bookmarks", "uid"], ["notifications", "recipientId"]]) {
       for (const d of await mine(col, field)) {
         await deleteDoc(d.ref);
         if (field === "followerId") await deleteDoc(doc(db, "notifications", `follow_${uid}_${d.data().followingId}`)).catch(() => {});
@@ -2358,8 +2859,9 @@ async function renderClips(clipId) {
 
 // One clip, with the next and previous ones a click or arrow key away.
 async function renderClip(id) {
+  if (!SAFE_ID.test(id)) return empty("This clip is gone", "It was deleted or taken down.", "movies", `<a class="outline-button" href="#/clips">See all clips</a>`);
   const [snap, list] = await Promise.all([
-    fb.getDoc(fb.doc(fb.db, "posts", id)),
+    fb.getDoc(fb.doc(fb.db, "posts", id)).catch(() => ({ exists: () => false })),
     clipOrder.length ? null : queryPosts([fb.where("kind", "==", "clip")], CLIPS_LIMIT)
   ]);
   if (list) clipOrder = list.map((p) => p.id);
@@ -2397,7 +2899,7 @@ const shortcutsOn = () => { try { return localStorage.getItem("rune-shortcuts") 
 function setShortcuts(on) {
   try { on ? localStorage.removeItem("rune-shortcuts") : localStorage.setItem("rune-shortcuts", "off"); } catch { /* private window */ }
 }
-const GO_KEYS = { h: ["/", "Home"], e: ["/explore", "Explore"], c: ["/channels", "Channels"], o: ["/communities", "Communities"], n: ["/notifications", "Notifications"], m: ["/dms", "Messages"], s: ["/saved", "Saved"] };
+const GO_KEYS = { h: ["/", "Home"], e: ["/explore", "Explore"], c: ["/channels", "Channels"], o: ["/communities", "Communities"], n: ["/notifications", "Notifications"], m: ["/dms", "Messages"], f: ["/friends", "Friends"], s: ["/saved", "Saved"] };
 const POST_KEYS = { l: ["[data-like]", "Like it"], r: ["[data-comment-toggle]", "Reply"], q: ["[data-quote]", "Quote it"], b: ["[data-save]", "Save it"] };
 function showShortcuts() {
   const rows = (list) => `<dl class="keys">${list.map(([k, what]) => `<div><dt>${k.split(" ").map((x) => `<kbd>${x}</kbd>`).join(" ")}</dt><dd>${what}</dd></div>`).join("")}</dl>`;
@@ -2434,8 +2936,12 @@ document.addEventListener("keydown", (e) => {
 /* ─── Single post ─────────────────────────────────────────────────────── */
 async function renderPost(postId) {
   const back = `<button class="back-link" data-history-back>${icon("back")}Back</button>`;
-  if (!postId) return empty("There's no post here", "The link might be missing its end.");
-  const snap = await fb.getDoc(fb.doc(fb.db, "posts", postId));
+  if (!postId || !SAFE_ID.test(postId)) return empty("There's no post here", "The link might be missing its end.");
+  const snap = await fb.getDoc(fb.doc(fb.db, "posts", postId)).catch((e) => {
+    if (e.code === "permission-denied") return null;
+    throw e;
+  });
+  if (!snap) return `${back}${empty("This post is private", "Only the people its author approves can see it.", "lock")}`;
   if (!snap.exists()) return `${back}${empty("This post is gone", "It was deleted or taken down.")}`;
   const [post] = await decoratePosts([{ id: snap.id, ...snap.data(), created: toDate(snap.data().createdAt) }]);
   return {
@@ -2453,11 +2959,7 @@ async function renderNotifications() {
   // Fetch the people, posts and replies the notifications point to.
   await loadProfiles(notes.map((n) => n.actorId));
   const postIds = [...new Set(notes.filter((n) => n.postId).map((n) => n.postId))];
-  const posts = new Map();
-  for (let i = 0; i < postIds.length; i += 30) {
-    const ps = await getDocs(query(collection(db, "posts"), where(documentId(), "in", postIds.slice(i, i + 30))));
-    ps.forEach((p) => posts.set(p.id, p.data()));
-  }
+  const posts = new Map((await postsById(postIds)).map((p) => [p.id, p]));
   const replies = new Map();
   await Promise.all(notes.filter((n) => n.commentId && posts.has(n.postId)).map(async (n) => {
     const c = await getDoc(doc(db, "posts", n.postId, "comments", n.commentId));
@@ -2482,26 +2984,27 @@ async function renderNotifications() {
   });
 
   const snippet = (text) => escapeHTML(text.length > 120 ? text.slice(0, 120) + "…" : text);
-  const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post", room: "wrote to you" };
+  const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post", room: "wrote to you", friend_request: "asked to be your friend", friend: "accepted your friend request", follow_request: "asked to follow you", follow_ok: "approved your follow request" };
+  const PERSONAL = ["follow", "friend_request", "friend", "follow_request", "follow_ok"];
   const items = rows.map((n) => {
     const actors = n.actors.map((id) => profiles.get(id) || GONE);
     const [actor] = actors;
     const strong = (p) => `<strong>${escapeHTML(p.displayName)}</strong>`;
     const who = actors.length === 1 ? strong(actor) : actors.length === 2 ? `${strong(actor)} and ${strong(actors[1])}` : `${strong(actor)} and ${actors.length - 1} others`;
     const post = posts.get(n.postId);
-    const link = n.type === "follow" ? `#/u/${encodeURIComponent(actor.username)}` : n.type === "room" ? `#/communities/${encodeURIComponent(n.communityId)}/${encodeURIComponent(n.roomId)}` : `#/p/${encodeURIComponent(n.postId)}`;
+    const link = n.type === "friend_request" ? "#/friends" : PERSONAL.includes(n.type) ? `#/u/${encodeURIComponent(actor.username)}` : n.type === "room" ? `#/communities/${encodeURIComponent(n.communityId)}/${encodeURIComponent(n.roomId)}` : `#/p/${encodeURIComponent(n.postId)}`;
     let detail = "";
     if (n.type === "room") {
       const place = hall.nameOf(n.communityId);
       detail = `${said.has(n.messageId) ? `<p class="note-quote">${snippet(said.get(n.messageId))}</p>` : `<p class="note-snippet muted">That message is gone.</p>`}${place ? `<p class="note-snippet">In ${escapeHTML(place)}</p>` : ""}`;
-    } else if (n.type !== "follow") {
+    } else if (!PERSONAL.includes(n.type)) {
       if (replies.has(n.commentId)) detail = `<p class="note-quote">${snippet(replies.get(n.commentId))}</p>`;
       const postText = post && (post.body || wordless(post));
       detail += post ? `<p class="${["mention", "quote"].includes(n.type) && !n.commentId ? "note-quote" : "note-snippet"}">${snippet(postText)}</p>` : `<p class="note-snippet muted">That post is gone.</p>`;
     }
     return `<li class="note${n.read ? "" : " unread"}">
       <a class="note-link" href="${link}">
-        <span class="note-kind${n.type === "like" ? " is-like" : ""}">${icon({ like: "heart", comment: "reply", follow: "user", mention: "pen", quote: "quote", room: "communities" }[n.type])}</span>
+        <span class="note-kind${n.type === "like" ? " is-like" : ""}">${icon({ like: "heart", comment: "reply", follow: "user", mention: "pen", quote: "quote", room: "communities", friend_request: "friends", friend: "friends", follow_request: "lock", follow_ok: "user" }[n.type] || "bell")}</span>
         <div class="note-body">
           <span class="note-faces">${actors.slice(0, 6).map((p) => avatar(p, "sm")).join("")}</span>
           <p class="note-text">${who} ${SAID[n.type] || ""} <time datetime="${n.created.toISOString()}">${timeAgo(n.created)}</time></p>
@@ -2509,12 +3012,14 @@ async function renderNotifications() {
         </div>
       </a>
       ${n.type === "follow" && actor.id ? `<div class="note-action">${followButton(actor)}</div>` : ""}
+      ${n.type === "friend_request" && actor.id && friendsIn.has(actor.id) ? `<div class="note-action">${friendButton(actor)}</div>` : ""}
+      ${n.type === "follow_request" && actor.id && followAsks.has(actor.id) ? `<div class="note-action"><button class="outline-button" data-follow-answer="approve/${actor.id}">Approve</button><button class="text-button" data-follow-answer="decline/${actor.id}">Decline</button></div>` : ""}
     </li>`;
   }).join("");
 
   return {
     html: `${pageHead("Notifications", "")}
-      ${notes.length ? `<ul class="note-list">${items}</ul>` : empty("All quiet", "Likes, replies, mentions and new followers turn up here.", "general")}`,
+      ${notes.length ? `<ul class="note-list">${items}</ul>` : empty("All quiet", "Likes, replies, mentions, new followers, and friend and follow requests turn up here.", "general")}`,
     // Opening the page marks everything shown as read.
     after: async () => {
       const unread = notes.filter((n) => !n.read);
@@ -2530,11 +3035,33 @@ async function renderNotifications() {
 const GONE = { displayName: "Deleted account", username: "" };
 
 /* ─── DMs ─────────────────────────────────────────────────────────────── */
+// Can I start a conversation with this person? Mirrors mayStart() in firestore.rules.
+function mayStartWith(person, followsMe) {
+  const setting = Object.hasOwn(DM_SETTINGS, person.dms) ? person.dms : "following";
+  const close = followsMe || friends.has(person.id);
+  return setting !== "none" && (setting === "everyone" || (close && (setting === "following" || friends.has(person.id))));
+}
+let openThread = null; // { cid, other, msgs }: the conversation on screen, for its menus
+
 function conversationListHTML() {
-  const shown = conversations.filter((c) => !blocked.has(otherMemberId(c)));
-  if (!shown.length) return `<p class="dm-list-empty">No conversations yet.</p>`;
+  const shown = conversations.filter((c) => isGroupChat(c) || !blocked.has(otherMemberId(c)));
+  const invites = groupInvites.filter((i) => !blocked.has(i.from));
+  const invitesHTML = invites.length ? `<h2 class="dm-list-head">Group invitations <span class="count">${invites.length}</span></h2>${invites.map((i) => {
+    const from = profiles.get(i.from) || GONE;
+    return `<div class="dm-invite">${groupTile(i.name)}<span class="dm-item-text"><strong>${escapeHTML(i.name)}</strong><small>From ${escapeHTML(from.displayName)}</small></span>
+      <span class="dm-invite-actions"><button class="outline-button" data-group-invite="join/${escapeHTML(i.id)}">Join</button><button class="text-button" data-group-invite="decline/${escapeHTML(i.id)}">Decline</button></span></div>`;
+  }).join("")}` : "";
+  if (!shown.length) return invitesHTML || `<p class="dm-list-empty">No conversations yet.</p>`;
+  const requests = shown.filter(isRequest), rest = shown.filter((c) => !isRequest(c));
+  const head = invitesHTML || requests.length;
+  return `${invitesHTML}${requests.length ? `<h2 class="dm-list-head">Requests <span class="count">${requests.length}</span></h2>${conversationItems(requests)}` : ""}${head && rest.length ? `<h2 class="dm-list-head">Conversations</h2>` : ""}${conversationItems(rest)}`;
+}
+const groupInitials = (name) => String(name || "").trim().split(/\s+/).slice(0, 2).map((w) => [...w][0] || "").join("").toUpperCase();
+const groupTile = (name, size = "") => `<span class="avatar group-tile ${size}" aria-hidden="true">${escapeHTML(groupInitials(name)) || icon("people")}</span>`;
+function conversationItems(list) {
   const { arg } = currentRoute();
-  return shown.map((c) => {
+  return list.map((c) => {
+    if (isGroupChat(c)) return groupItem(c, arg);
     const other = profiles.get(otherMemberId(c)) || { ...GONE, id: otherMemberId(c), username: "~" + otherMemberId(c) };
     const last = c.lastMessage;
     const preview = last ? (last.senderId === me.id ? "You: " : "") + last.body : "";
@@ -2550,11 +3077,30 @@ function conversationListHTML() {
   }).join("");
 }
 
+function groupItem(c, arg) {
+  const last = c.lastMessage;
+  const hidden = last && isHidden(last.senderId);
+  const who = !last ? "" : last.senderId === me.id ? "You: " : `${(profiles.get(last.senderId) || GONE).displayName}: `;
+  const preview = !last ? plural(c.members.length, "person", "people") : hidden ? "A message you've hidden" : who + last.body;
+  const unread = isUnread(c) && !hidden;
+  return `<a class="dm-item${arg === "+" + c.id ? " active" : ""}${unread ? " unread" : ""}" href="#/dms/+${encodeURIComponent(c.id)}">
+      ${groupTile(c.name)}
+      <span class="dm-item-text">
+        <span class="dm-item-top"><strong>${escapeHTML(c.name)}</strong>${c.updatedAt ? `<time>${timeAgo(toDate(c.updatedAt))}</time>` : ""}</span>
+        <span class="dm-item-preview">${escapeHTML(preview.length > 70 ? preview.slice(0, 70) + "…" : preview)}</span>
+      </span>
+      ${unread ? `<span class="dm-dot" aria-label="Unread"></span>` : ""}
+    </a>`;
+}
+
 async function renderDMs(username) {
-  const listPane = `<aside class="dm-sidebar">
-    <h1 class="dm-title">Messages</h1>
+  // Built when the page is drawn, not before its loading: the list may change meanwhile.
+  const listPane = () => `<aside class="dm-sidebar">
+    <div class="dm-title-row"><h1 class="dm-title">Messages</h1><button class="outline-button" data-new-group>${icon("people")}New group</button></div>
     <nav class="dm-list" id="dm-list" aria-label="Conversations">${conversationListHTML()}</nav>
   </aside>`;
+  // "+<id>" is a group conversation.
+  if (username?.startsWith("+")) return renderGroup(username.slice(1), listPane);
 
   if (!username) {
     // No conversation open: offer people who follow you.
@@ -2562,21 +3108,22 @@ async function renderDMs(username) {
     const snap = await getDocs(query(collection(db, "follows"), where("followingId", "==", me.id), limit(50)));
     const ids = snap.docs.map((d) => d.data().followerId);
     await loadProfiles(ids);
-    const people = ids.map((id) => profiles.get(id)).filter((p) => p && !blocked.has(p.id));
-    return `<div class="dm-layout">${listPane}
+    await loadProfiles([...friends]);
+    const people = [...new Set([...friends, ...ids])].map((id) => profiles.get(id)).filter((p) => p && !blocked.has(p.id));
+    return `<div class="dm-layout">${listPane()}
       <section class="dm-pane dm-start">
         <h2>Say hello</h2>
-        <p class="muted">You can write first to anyone who follows you. After that, it goes both ways.</p>
+        <p class="muted">You can write first to your friends and anyone who follows you, unless they've changed who can message them. Some people take messages from anyone, as requests. Who can write to you is in <a class="text-button" href="#/settings">Settings</a>.</p>
         ${people.length
           ? `<ul class="dm-people">${people.map((p) => `<li><a href="#/dms/${encodeURIComponent(p.username)}">${avatar(p, "sm")}<strong>${escapeHTML(p.displayName)}</strong><span>@${escapeHTML(p.username)}</span></a></li>`).join("")}</ul>`
-          : `<p class="dm-none">Nobody follows you yet. When someone does, you'll find them here.</p>`}
+          : `<p class="dm-none">No friends or followers yet. When you have some, you'll find them here.</p>`}
       </section></div>`;
   }
 
   // "~<id>" is a conversation with an account that has been deleted.
   const other = username.startsWith("~") ? { ...GONE, id: username.slice(1), gone: true } : await profileByUsername(username);
   if (!other || other.id === me.id) {
-    return `<div class="dm-layout">${listPane}<section class="dm-pane">${empty("Nobody by that name", `There's no @${escapeHTML(username)} on RUNE.`)}</section></div>`;
+    return `<div class="dm-layout">${listPane()}<section class="dm-pane">${empty("Nobody by that name", `There's no @${escapeHTML(username)} on RUNE.`)}</section></div>`;
   }
   const { doc, getDoc, db } = fb;
   const cid = conversationId(me.id, other.id);
@@ -2585,20 +3132,33 @@ async function renderDMs(username) {
     getDoc(doc(db, "follows", `${other.id}_${me.id}`))
   ]);
   const isBlocked = blocked.has(other.id);
-  const canWrite = !isBlocked && !other.gone && (conv.exists() || followsMe.exists());
+  const canWrite = !isBlocked && !other.gone && (conv.exists() || mayStartWith(other, followsMe.exists()));
+  const waitingOnMe = conv.exists() && conv.data().pending === me.id;
+  const waitingOnThem = conv.exists() && conv.data().pending === other.id;
   const profileLink = `#/u/${encodeURIComponent(other.username)}`;
+  const setting = Object.hasOwn(DM_SETTINGS, other.dms) ? other.dms : "following";
+  const locked = other.gone ? "This account has been deleted."
+    : isBlocked ? `You've blocked @${escapeHTML(other.username)}. <button class="text-button" data-safety="unblock/${other.id}">Unblock</button>`
+    : setting === "none" ? `@${escapeHTML(other.username)} isn't taking new messages.`
+    : setting === "friends" ? `@${escapeHTML(other.username)} only takes messages from friends.`
+    : `You can write to @${escapeHTML(other.username)} once they follow you, or you're friends.`;
 
-  const html = `<div class="dm-layout thread-open">${listPane}
+  const html = `<div class="dm-layout thread-open">${listPane()}
     <section class="dm-pane dm-thread" aria-label="Conversation with ${escapeHTML(other.displayName)}">
       <header class="dm-thread-head">
         <a class="dm-back" href="#/dms" aria-label="All conversations" title="All conversations">${icon("back")}</a>
         ${other.gone ? `<span class="dm-thread-who">${avatar(other)}<strong>Deleted account</strong></span>` : `<a href="${profileLink}" class="dm-thread-who">${avatar(other)}<span><strong>${escapeHTML(other.displayName)}</strong><small>@${escapeHTML(other.username)}</small></span></a>`}
+        ${conv.exists() && !conv.data().pending && !isBlocked && !other.gone && calls?.supported ? `<button class="icon-button" data-call="${other.id}" data-call-kind="voice" aria-label="Voice call with ${escapeHTML(other.displayName)}" title="Voice call">${icon("phone")}</button><button class="icon-button" data-call="${other.id}" data-call-kind="video" aria-label="Video call with ${escapeHTML(other.displayName)}" title="Video call">${icon("video")}</button>` : ""}
         <button class="icon-button" ${other.gone ? "hidden " : ""}data-menu="person/${other.id}" aria-haspopup="menu" aria-label="More for @${escapeHTML(other.username)}" title="More">${icon("more")}</button>
       </header>
       <div class="dm-messages" id="dm-messages" aria-live="polite">${conv.exists() ? loading() : `<p class="dm-hello">${canWrite ? `You and ${escapeHTML(other.displayName)}, from the beginning.` : ""}</p>`}</div>
-      ${canWrite
+      ${waitingOnThem ? `<p class="dm-request-note">This is waiting as a request. @${escapeHTML(other.username)} sees it once they accept.</p>` : ""}
+      ${waitingOnMe && !isBlocked
+        ? `<div class="dm-request"><p><strong>${escapeHTML(other.displayName)} wants to message you.</strong> They won't know you've seen it unless you accept.</p>
+            <div><button class="primary" data-dm-request="accept/${cid}">Accept</button><button class="outline-button" data-dm-request="block/${other.id}">Block</button></div></div>`
+        : canWrite
         ? chatBox(`Write to ${escapeHTML(other.displayName)}`, `data-to="${other.id}" data-placeholder="Write to ${escapeHTML(other.displayName)}"`)
-        : `<p class="dm-locked">${other.gone ? "This account has been deleted." : isBlocked ? `You've blocked @${escapeHTML(other.username)}. <button class="text-button" data-safety="unblock/${other.id}">Unblock</button>` : `You can write to @${escapeHTML(other.username)} once they follow you.`}</p>`}
+        : `<p class="dm-locked">${locked}</p>`}
     </section></div>`;
 
   return {
@@ -2612,7 +3172,7 @@ async function renderDMs(username) {
 
 const dayHTML = (when) => `<p class="dm-day">${when.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</p>`;
 const clock = (when) => when.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-function watchThread(cid, other, token) {
+function watchThread(cid, other, token, group = null) {
   const { collection, query, orderBy, limitToLast, onSnapshot, doc, updateDoc, serverTimestamp, db } = fb;
   pageUnsubs.push(onSnapshot(
     query(collection(db, "conversations", cid, "messages"), orderBy("createdAt"), limitToLast(200)),
@@ -2621,7 +3181,9 @@ function watchThread(cid, other, token) {
       const box = $("#dm-messages");
       if (!box) return;
       const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-      const msgs = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+      // In a group, messages from people I've blocked or muted are left out.
+      const msgs = safeDocs(snap).map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) })).filter((m) => !group || !isHidden(m.senderId));
+      openThread = { cid, other, group, msgs: new Map(msgs.map((m) => [m.id, m])) };
       let prev = null;
       const entries = [];
       msgs.forEach((m) => {
@@ -2631,18 +3193,22 @@ function watchThread(cid, other, token) {
         const day = !prev || toDate(prev.createdAt).toDateString() !== when.toDateString();
         prev = m;
         if (day) entries.push([`day-${m.id}`, dayHTML(when)]);
+        const sender = group && !mine && (!grouped || day) ? profiles.get(m.senderId) || GONE : null;
         entries.push([m.id, `<div class="dm-msg${mine ? " mine" : ""}${grouped && !day ? " grouped" : ""}">
+            ${sender ? `<a class="dm-sender" href="${sender.username ? `#/u/${encodeURIComponent(sender.username)}` : "#/dms"}">${escapeHTML(sender.displayName)}</a>` : ""}
             ${mediaHTML(m)}${m.body ? `<p>${richText(m.body)}</p>` : ""}
             <time datetime="${when.toISOString()}" title="${when.toLocaleString()}">${clock(when)}</time>
+            <button class="icon-button dm-more" data-menu="dm/${m.id}" aria-haspopup="menu" aria-label="More for this message" title="More">${icon("more")}</button>
           </div>`]);
       });
-      patchList(box, entries.length ? entries : [["hello", `<p class="dm-hello">You and ${escapeHTML(other.displayName)}, from the beginning.</p>`]]);
+      patchList(box, entries.length ? entries : [["hello", `<p class="dm-hello">${group ? `The start of ${escapeHTML(group.name)}.` : `You and ${escapeHTML(other.displayName)}, from the beginning.`}</p>`]]);
       if (atBottom || msgs.at(-1)?.senderId === me.id || !box.dataset.scrolled) {
         box.scrollTop = box.scrollHeight;
         box.dataset.scrolled = "1";
       }
-      // Mark as read when there's something new from them.
+      // Mark as read when there's something new from them (but not a request: that waits until it's accepted).
       const c = conversations.find((x) => x.id === cid);
+      if (c && isRequest(c)) return;
       if (!c || isUnread(c)) updateDoc(doc(db, "conversations", cid), { [`readAt.${me.id}`]: serverTimestamp() }).catch(() => {});
     },
     (e) => {
@@ -2653,6 +3219,18 @@ function watchThread(cid, other, token) {
   ));
 }
 
+const sendGroupMessage = (form) => sendChat(form, async (body, attached) => {
+  const { doc, collection, writeBatch, serverTimestamp, db } = fb;
+  const convRef = doc(db, "conversations", form.dataset.group);
+  const msgRef = doc(collection(convRef, "messages"));
+  const addTurn = await takeTurn("message", msgRef.id);
+  const batch = writeBatch(db);
+  batch.set(msgRef, { senderId: me.id, body, createdAt: serverTimestamp(), ...attached });
+  addTurn(batch);
+  batch.update(convRef, { lastMessage: { body: body || wordless(attached), senderId: me.id, at: serverTimestamp() }, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
+  await batch.commit();
+});
+
 const sendMessage = (form) => sendChat(form, async (body, attached) => {
   const { doc, collection, getDoc, writeBatch, serverTimestamp, db } = fb;
   const otherId = form.dataset.to;
@@ -2662,14 +3240,248 @@ const sendMessage = (form) => sendChat(form, async (body, attached) => {
   const msgRef = doc(collection(convRef, "messages"));
   const addTurn = await takeTurn("message", msgRef.id);
   const lastMessage = { body: body || wordless(attached), senderId: me.id, at: serverTimestamp() };
-  const batch = writeBatch(db);
-  batch.set(msgRef, { senderId: me.id, body, createdAt: serverTimestamp(), ...attached });
-  addTurn(batch);
-  if (existed) batch.update(convRef, { lastMessage, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
-  else batch.set(convRef, { members: [me.id, otherId].sort(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastMessage, readAt: { [me.id]: serverTimestamp() } });
-  await batch.commit();
+  // pending: a new conversation waits as a request unless they follow me or we're
+  // friends, or if they've restricted me (which only the rules know, so try both).
+  const write = async (pending) => {
+    const batch = writeBatch(db);
+    batch.set(msgRef, { senderId: me.id, body, createdAt: serverTimestamp(), ...attached });
+    addTurn(batch);
+    if (existed) batch.update(convRef, { lastMessage, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
+    else batch.set(convRef, { members: [me.id, otherId].sort(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastMessage, readAt: { [me.id]: serverTimestamp() }, ...(pending && { pending: otherId }) });
+    await batch.commit();
+  };
+  if (existed) await write(false);
+  else {
+    const close = friends.has(otherId) || (await getDoc(doc(db, "follows", `${otherId}_${me.id}`))).exists();
+    await write(!close).catch((e) => (close && e.code === "permission-denied" ? write(true) : Promise.reject(e)));
+  }
   if (!existed && form.isConnected) watchThread(cid, profiles.get(otherId), renderToken);
 });
+
+/* ─── Group conversations ─────────────────────────────────────────────── */
+// Up to GROUP_MAX people. Whoever starts one is its owner, and nobody is put
+// in a group without accepting an invitation first.
+async function renderGroup(cid, listPane) {
+  const shell = (inner) => `<div class="dm-layout thread-open">${listPane()}<section class="dm-pane">${inner}</section></div>`;
+  const gone = shell(empty("This group isn't here", "It was closed, or you're not in it any more.", "", `<a class="outline-button" href="#/dms">All conversations</a>`));
+  if (!SAFE_ID.test(cid)) return gone;
+  const snap = await fb.getDoc(fb.doc(fb.db, "conversations", cid)).catch(() => null);
+  if (!snap?.exists() || !isGroupChat(snap.data()) || !snap.data().members.includes(me.id)) return gone;
+  const g = { id: cid, ...snap.data() };
+  await loadProfiles(g.members);
+  const others = g.members.filter((m) => m !== me.id).map((m) => profiles.get(m) || GONE);
+  const names = others.length ? others.slice(0, 3).map((p) => p.displayName).join(", ") + (others.length > 3 ? ` and ${others.length - 3} more` : "") : "Just you so far";
+  return {
+    html: `<div class="dm-layout thread-open">${listPane()}
+    <section class="dm-pane dm-thread" aria-label="${escapeHTML(g.name)}">
+      <header class="dm-thread-head">
+        <a class="dm-back" href="#/dms" aria-label="All conversations" title="All conversations">${icon("back")}</a>
+        <button class="dm-thread-who as-button" data-group="people/${cid}" title="People in this group">${groupTile(g.name)}<span><strong>${escapeHTML(g.name)}</strong><small>${escapeHTML(names)}</small></span></button>
+        <button class="icon-button" data-group="invite/${cid}" aria-label="Invite people" title="Invite people">${icon("plus")}</button>
+        <button class="icon-button" data-menu="group/${cid}" aria-haspopup="menu" aria-label="More for this group" title="More">${icon("more")}</button>
+      </header>
+      <div class="dm-messages" id="dm-messages" aria-live="polite">${loading()}</div>
+      ${chatBox(`Write to ${escapeHTML(g.name)}`, `data-group="${cid}" data-placeholder="Write to ${escapeHTML(g.name)}"`)}
+    </section></div>`,
+    after: (token) => {
+      watchThread(cid, null, token, g);
+      $("#chat-text")?.focus();
+    }
+  };
+}
+const groupNow = (cid) => conversations.find((c) => c.id === cid) || (openThread?.cid === cid ? { id: cid, ...openThread.group } : null);
+
+function groupMenu(cid) {
+  const g = groupNow(cid);
+  if (!g) return [];
+  return [
+    { icon: "people", label: "People in this group", run: () => openGroupPeople(cid) },
+    { icon: "plus", label: "Invite people", run: () => openGroupInvite(cid) },
+    { icon: "pen", label: "Rename the group", run: () => openGroupRename(cid) },
+    { icon: "door", label: "Leave the group", confirm: g.members.length === 1 ? "Leave and close it" : "Leave for good", danger: true, run: () => leaveGroup(cid) }
+  ];
+}
+function groupAction(btn) {
+  const [action, cid] = btn.dataset.group.split("/");
+  if (action === "people") openGroupPeople(cid);
+  else if (action === "invite") openGroupInvite(cid);
+  else if (action === "remove") removeFromGroup(cid, btn.dataset.uid, btn);
+  else if (action === "uninvite") fb.deleteDoc(fb.doc(fb.db, "groupInvites", `${cid}_${btn.dataset.uid}`)).then(() => { btn.closest("li")?.remove(); toast("Invitation taken back."); }, (e) => fail(e, "That didn't go through. Try again."));
+}
+
+function openNewGroup() {
+  openSheet({
+    title: "New group",
+    intro: `A conversation for up to ${GROUP_MAX} people. You invite them next, and each one joins by accepting.`,
+    fields: `<label for="group-name">Name</label><input id="group-name" name="name" maxlength="60" required placeholder="What it's for">`,
+    submit: "Start it",
+    run: async ({ name }) => {
+      const { doc, collection, setDoc, serverTimestamp, db } = fb;
+      name = name.trim();
+      if (!name) throw new Notice("Give it a name.");
+      checkMayAct();
+      checkFilter(name);
+      const ref = doc(collection(db, "conversations"));
+      await setDoc(ref, { group: true, name, ownerId: me.id, members: [me.id], createdAt: serverTimestamp(), updatedAt: serverTimestamp(), readAt: { [me.id]: serverTimestamp() } });
+      go(`/dms/+${ref.id}`);
+      setTimeout(() => openGroupInvite(ref.id), 400);
+    }
+  });
+}
+
+function openGroupInvite(cid) {
+  const g = groupNow(cid);
+  if (!g) return;
+  if (g.members.length >= GROUP_MAX) return toast(`The group is full: ${GROUP_MAX} people at most.`);
+  openSheet({
+    title: `Invite someone to ${escapeHTML(g.name)}`,
+    intro: "They can be invited if they'd take a message from you: friends, people who follow you, and anyone who takes messages from everyone.",
+    fields: `<label for="invite-name">Username</label><input id="invite-name" name="username" maxlength="31" required placeholder="@name" autocomplete="off">`,
+    submit: "Invite",
+    run: async ({ username }) => {
+      const { doc, getDoc, setDoc, serverTimestamp, db } = fb;
+      checkMayAct();
+      const person = await profileByUsername(username.trim().replace(/^@/, "").toLowerCase());
+      if (!person) throw new Notice(`There's nobody called @${escapeHTML(username.replace(/^@/, ""))}.`);
+      if (person.id === me.id) throw new Notice("You're already in it.");
+      if (g.members.includes(person.id)) throw new Notice(`@${escapeHTML(person.username)} is already in it.`);
+      if (blocked.has(person.id)) throw new Notice(`You've blocked @${escapeHTML(person.username)}.`);
+      const followsMe = (await getDoc(doc(db, "follows", `${person.id}_${me.id}`))).exists();
+      if (!mayStartWith(person, followsMe)) throw new Notice(`@${escapeHTML(person.username)} doesn't take messages from you, so they can't be invited.`);
+      try {
+        await setDoc(doc(db, "groupInvites", `${cid}_${person.id}`), { cid, from: me.id, to: person.id, name: g.name, createdAt: serverTimestamp() });
+      } catch (e) {
+        if (e.code === "permission-denied") throw new Notice(`@${escapeHTML(person.username)} can't be invited to this group.`);
+        throw e;
+      }
+      toast(`Invited @${person.username}. They'll join if they accept.`);
+    }
+  });
+}
+
+async function openGroupPeople(cid) {
+  const g = groupNow(cid);
+  if (!g) return;
+  const { collection, query, where, getDocs, db } = fb;
+  const invited = await getDocs(query(collection(db, "groupInvites"), where("cid", "==", cid))).then((s) => s.docs.map((d) => d.data()), (e) => { console.error(e); return []; });
+  await loadProfiles([...g.members, ...invited.map((i) => i.to)]);
+  const owner = g.ownerId === me.id;
+  const row = (p, extra) => `<li class="person-row"><a href="#/u/${encodeURIComponent(p.username || "")}" class="person-link">${avatar(p)}<span><strong>${escapeHTML(p.displayName)}</strong><small>${p.username ? "@" + escapeHTML(p.username) : ""}</small></span></a><span class="person-actions">${extra}</span></li>`;
+  openSheet({
+    title: escapeHTML(g.name),
+    intro: `${plural(g.members.length, "person", "people")}, of ${GROUP_MAX} at most.`,
+    fields: `<ul class="group-people">${g.members.map((m) => {
+      const p = profiles.get(m) || { ...GONE, id: m };
+      const tag = m === g.ownerId ? `<span class="muted">Owner</span>` : "";
+      return row(p, tag + (owner && m !== me.id ? `<button type="button" class="text-button danger" data-group="remove/${cid}" data-uid="${m}">Remove</button>` : ""));
+    }).join("")}</ul>
+    ${invited.length ? `<h3>Invited</h3><ul class="group-people">${invited.map((i) => row(profiles.get(i.to) || GONE, i.from === me.id || owner ? `<button type="button" class="text-button" data-group="uninvite/${cid}" data-uid="${i.to}">Take back</button>` : "")).join("")}</ul>` : ""}`,
+    submit: "Done",
+    run: async () => {}
+  });
+}
+
+function openGroupRename(cid) {
+  const g = groupNow(cid);
+  if (!g) return;
+  openSheet({
+    title: "Rename the group",
+    intro: "Everyone in it sees the new name.",
+    fields: `<label for="group-rename">Name</label><input id="group-rename" name="name" maxlength="60" required value="${escapeHTML(g.name)}">`,
+    submit: "Save",
+    run: async ({ name }) => {
+      name = name.trim();
+      if (!name || name === g.name) return;
+      checkMayAct();
+      checkFilter(name);
+      await fb.updateDoc(fb.doc(fb.db, "conversations", cid), { name });
+      toast("Renamed");
+      renderPage();
+    }
+  });
+}
+
+async function leaveGroup(cid) {
+  const { doc, updateDoc, deleteDoc, arrayRemove, db } = fb;
+  const g = groupNow(cid);
+  if (!g) return;
+  try {
+    const ref = doc(db, "conversations", cid);
+    const rest = g.members.filter((m) => m !== me.id);
+    if (!rest.length) await deleteDoc(ref);
+    else await updateDoc(ref, { members: arrayRemove(me.id), ...(g.ownerId === me.id && { ownerId: rest[0] }) });
+    toast(`You've left ${g.name}.`);
+    go("/dms");
+  } catch (e) {
+    fail(e, "You're still in the group. Try again.");
+  }
+}
+
+async function removeFromGroup(cid, uid, btn) {
+  if (!confirmed(btn, "Remove them?")) return;
+  try {
+    await fb.updateDoc(fb.doc(fb.db, "conversations", cid), { members: fb.arrayRemove(uid) });
+    btn.closest("li")?.remove();
+    toast(`Removed @${profiles.get(uid)?.username ?? ""}.`);
+  } catch (e) {
+    fail(e, "They're still in the group. Try again.");
+  }
+}
+
+async function answerInvite(btn) {
+  const { doc, writeBatch, deleteDoc, arrayUnion, serverTimestamp, db } = fb;
+  const [action, id] = btn.dataset.groupInvite.split("/");
+  const invite = groupInvites.find((i) => i.id === id);
+  if (!invite) return;
+  btn.disabled = true;
+  try {
+    if (action === "join") {
+      const batch = writeBatch(db);
+      batch.update(doc(db, "conversations", invite.cid), { members: arrayUnion(me.id), [`readAt.${me.id}`]: serverTimestamp() });
+      batch.delete(doc(db, "groupInvites", id));
+      await batch.commit();
+      go(`/dms/+${invite.cid}`);
+    } else {
+      await deleteDoc(doc(db, "groupInvites", id));
+      toast("Declined. They aren't told.");
+    }
+  } catch (e) {
+    // The group may have filled up or closed since.
+    if (action === "join") deleteDoc(doc(db, "groupInvites", id)).catch(() => {});
+    fail(e, action === "join" ? "You couldn't join. The group may be full, or closed." : "That didn't go through. Try again.");
+    btn.disabled = false;
+  }
+}
+
+function dmMenu(mid) {
+  const m = openThread?.msgs.get(mid);
+  if (!m) return [];
+  if (m.senderId === me.id) return [{ icon: "trash", label: "Delete message", confirm: "Delete it for good", danger: true, run: () => deleteDM(mid) }];
+  return [{ icon: "flag", label: "Report this message", run: () => openReport("dm", mid) }];
+}
+async function deleteDM(mid) {
+  const m = openThread.msgs.get(mid);
+  try {
+    await fb.deleteDoc(fb.doc(fb.db, "conversations", openThread.cid, "messages", mid));
+    deleteMedia(validMedia(m));
+    toast("Message deleted");
+  } catch (e) {
+    fail(e, "That message is still there. Try again.");
+  }
+}
+async function answerRequest(btn) {
+  const [what, id] = btn.dataset.dmRequest.split("/");
+  if (what === "block") return setSafety("block", id, btn);
+  btn.disabled = true;
+  try {
+    await fb.updateDoc(fb.doc(fb.db, "conversations", id), { pending: "" });
+    toast("Accepted. You can write back now.");
+    renderPage();
+  } catch (e) {
+    btn.disabled = false;
+    fail(e);
+  }
+}
 
 /* ─── Events (delegated once on the page container) ───────────────────── */
 const page = $("#app"); // covers the page, the side rail and the dialogs
@@ -2702,6 +3514,7 @@ page.addEventListener("click", (e) => {
   else if (d.dropFollower) dropFollower(t);
   else if (d.replyTo) {
     const input = t.closest(".comment-area").querySelector(".comment-form input");
+    if (!input) return;
     const at = `@${d.replyTo} `;
     if (!input.value.includes(at)) input.value = at + input.value;
     input.focus();
@@ -2711,6 +3524,30 @@ page.addEventListener("click", (e) => {
   else if (d.photoStep) { showPhoto(Number(d.photoStep)); $(`#viewer [data-photo-step="${d.photoStep}"]`).focus(); }
   else if (d.wall) { wallFilter = d.wall; $("#wall-box").innerHTML = wallHTML(); $(`[data-wall="${d.wall}"]`).focus(); }
   else if (d.copyLink) copyLink(d.copyLink);
+  else if (d.vote) castVote(t);
+  else if (d.release) releaseReply(t);
+  else if ("pollToggle" in d) {
+    const box = $("#composer-poll");
+    if (box.hidden && pendingMedia.length) return composerError("A poll can't have photos or files as well.");
+    box.hidden = !box.hidden;
+    t.setAttribute("aria-pressed", String(!box.hidden));
+    t.classList.toggle("active", !box.hidden);
+    composerError();
+    if (!box.hidden) box.querySelector("input").focus();
+  }
+  else if (d.friend) friendAction(t);
+  else if (d.followAnswer) { t.disabled = true; answerFollow(...d.followAnswer.split("/")); }
+  else if (d.privacyAll) setPostsPrivacy(t, d.privacyAll === "private");
+  else if (d.dmRequest) answerRequest(t);
+  else if ("newGroup" in d) openNewGroup();
+  else if (d.groupInvite) answerInvite(t);
+  else if (d.group) groupAction(t);
+  else if (d.call) calls.startCall(d.call, d.callKind === "video");
+  else if (d.admin) adminAction(t);
+  else if (d.exportData !== undefined) exportData(t);
+  else if (t.id === "settings-password") openChangePassword();
+  else if (t.id === "settings-email") openChangeEmail();
+  else if (t.id === "settings-appeal") openAppeal();
   else if (d.like) toggleLike(t);
   else if (d.join) toggleJoin(t);
   else if (d.follow) toggleFollow(t);
@@ -2737,7 +3574,7 @@ page.addEventListener("click", (e) => {
     t.textContent = clamped ? "Read the rest" : "Fold it up";
   } else if (d.commentToggle) {
     const area = $("#comments-" + d.commentToggle);
-    if (area.classList.contains("hidden")) { openComments(d.commentToggle); area.querySelector("input").focus(); }
+    if (area.classList.contains("hidden")) { openComments(d.commentToggle); area.querySelector("input")?.focus(); }
     else { area.classList.add("hidden"); t.setAttribute("aria-expanded", "false"); }
   } else if (t.id === "avatar-remove") {
     pendingAvatar = "";
@@ -2769,6 +3606,25 @@ page.addEventListener("change", async (e) => {
   if (e.target.name === "theme") return setTheme(e.target.value);
   if (e.target.id === "post-channel") return keepDraft();
   if (e.target.id === "shortcuts-toggle") return setShortcuts(e.target.checked);
+  if (e.target.id === "sounds-toggle") {
+    try { e.target.checked ? localStorage.removeItem("rune-sounds") : localStorage.setItem("rune-sounds", "off"); } catch { /* private window */ }
+    if (e.target.checked) chime("message", true);
+    return;
+  }
+  if (e.target.id === "private-toggle") return setPrivate(e.target);
+  if (e.target.id === "dm-setting") {
+    const value = e.target.value, was = me.dms || "following";
+    try {
+      if (suspension) throw new Notice("A suspended account can't change its settings.");
+      await fb.updateDoc(fb.doc(fb.db, "users", me.id), { dms: value });
+      me.dms = value;
+      toast("Saved");
+    } catch (err) {
+      e.target.value = was;
+      fail(err, "That didn't save. Try again.");
+    }
+    return;
+  }
   if (e.target.id !== "avatar-input") return;
   const file = e.target.files[0];
   e.target.value = "";
@@ -2807,7 +3663,13 @@ page.addEventListener("submit", async (e) => {
     return pendingSearch ? go("/explore") : undefined;
   }
   if (f.id === "profile-form") return saveProfile(f);
-  if (f.id === "chat-form") return f.dataset.to ? sendMessage(f) : hall.sendToRoom(f);
+  const admin = { "admin-add-mod": addModerator, "admin-add-channel": addChannel, "admin-filter": saveFilter }[f.id];
+  if (admin) {
+    btn.disabled = true;
+    try { await admin(f); renderPage(); } catch (err) { fail(err); } finally { btn.disabled = false; }
+    return;
+  }
+  if (f.id === "chat-form") return f.dataset.to ? sendMessage(f) : f.dataset.group ? sendGroupMessage(f) : hall.sendToRoom(f);
 
   if (f.id === "composer") {
     const text = $("#post-text");
@@ -2815,7 +3677,14 @@ page.addEventListener("submit", async (e) => {
     const items = [...pendingMedia];
     const clipsOnly = "clipsOnly" in f.dataset;
     if (clipsOnly && !items.length) return composerError("Choose a video first.");
+    const pollOn = !$("#composer-poll")?.hidden;
+    const choices = pollOn ? $$("[data-poll-choice]").map((i) => i.value.trim()).filter(Boolean) : [];
+    if (pollOn && !body) { composerError("A poll needs a question. Write it in the box above."); return text.focus(); }
+    if (pollOn && choices.length < 2) return composerError("A poll needs at least two choices.");
+    if (pollOn && body.length > 500) return composerError("Keep a poll's question under 500 characters.");
+    if (pollOn && items.length) return composerError("A poll can't have photos or files as well.");
     if (!body && !items.length) return text.focus();
+    try { checkFilter(body); } catch (err) { return composerError(err.message); }
     composerError();
     btn.disabled = true;
     f.classList.add("busy");
@@ -2829,13 +3698,20 @@ page.addEventListener("submit", async (e) => {
       const post = {
         authorId: me.id, authorUsername: me.username, authorName: me.displayName,
         channelId: $("#post-channel").value, body,
-        createdAt: serverTimestamp(), likeCount: 0, commentCount: 0
+        createdAt: serverTimestamp(), likeCount: 0, commentCount: 0,
+        private: me.private === true, words: wordsIn(body, ...(pollOn ? choices : []))
       };
       if (uploaded.length) {
         post.media = uploaded;
         post.mediaIds = uploaded.map((m) => m.id); // lets the Worker check that a file is in use
         post.kind = { video: "clip", image: "photo", file: "files" }[uploaded[0].type];
       }
+      if (pollOn) {
+        post.kind = "poll";
+        post.poll = { options: choices, counts: Object.fromEntries(choices.map((_, i) => [POLL_KEYS[i], 0])) };
+      }
+      const replies = $("#post-replies")?.value;
+      if (replies && replies !== "all" && Object.hasOwn(REPLY_SETTINGS, replies)) post.replies = replies;
       const tags = tagsIn(body);
       if (tags.length) post.tags = tags;
       const quoteId = pendingQuote;
@@ -2849,7 +3725,7 @@ page.addEventListener("submit", async (e) => {
       discardDraft();
       if (!clipsOnly) forgetDraft();
       tellPeople(body, { postId: ref.id, quotedAuthor });
-      toast(post.kind === "clip" ? "Clip published" : "Post published");
+      toast(post.kind === "clip" ? "Clip published" : post.kind === "poll" ? "Poll published" : "Post published");
       // Show it, unless that would interrupt something like a half-written message.
       if (["home", "explore", "c", "u", "clips"].includes(currentRoute().section)) { renderPage(); window.scrollTo(0, 0); }
     } catch (err) {
@@ -2872,19 +3748,32 @@ page.addEventListener("submit", async (e) => {
     btn.disabled = true;
     try {
       checkMayAct();
+      checkFilter(body);
       const ref = doc(collection(db, "posts", postId, "comments"));
       const addTurn = await takeTurn("reply", ref.id, body);
       const postAuthor = f.closest(".post")?.dataset.author;
-      const batch = writeBatch(db);
-      batch.set(ref, { authorId: me.id, authorUsername: me.username, authorName: me.displayName, body, createdAt: serverTimestamp() });
-      batch.update(doc(db, "posts", postId), { commentCount: increment(1), lastCommentId: ref.id });
-      addTurn(batch);
-      if (postAuthor && postAuthor !== me.id) {
-        batch.set(doc(db, "notifications", `comment_${ref.id}`), {
-          type: "comment", actorId: me.id, recipientId: postAuthor, postId, commentId: ref.id, read: false, createdAt: serverTimestamp()
+      // held: the post's author has restricted me. The rules insist the reply
+      // says so; this browser can't read restrictions, so it finds out by trying.
+      const write = async (held) => {
+        const batch = writeBatch(db);
+        batch.set(ref, { authorId: me.id, authorUsername: me.username, authorName: me.displayName, body, createdAt: serverTimestamp(), private: postCache.get(postId)?.private === true, ...(held && { held: true }) });
+        batch.update(doc(db, "posts", postId), { commentCount: increment(1), lastCommentId: ref.id });
+        addTurn(batch);
+        if (!held && postAuthor && postAuthor !== me.id) {
+          batch.set(doc(db, "notifications", `comment_${ref.id}`), {
+            type: "comment", actorId: me.id, recipientId: postAuthor, postId, commentId: ref.id, read: false, createdAt: serverTimestamp()
+          });
+        }
+        await batch.commit();
+      };
+      await write(false).catch(async (e) => {
+        if (e.code !== "permission-denied" || !postAuthor || postAuthor === me.id) throw e;
+        await write(true).catch((again) => {
+          const p = postCache.get(postId);
+          if (again.code === "permission-denied" && p && replySetting(p) !== "all") throw new Notice(replyLimitText(p));
+          throw again;
         });
-      }
-      await batch.commit();
+      });
       input.value = "";
       tellPeople(body, { postId, commentId: ref.id, told: [postAuthor] });
       bumpCommentCount(postId, 1);
@@ -2962,7 +3851,7 @@ function openEditor(id) {
       if (!body && !p.kind) throw new Notice("A post needs some words. To take it down, delete it.");
       if (body === p.body) return;
       checkMayAct();
-      const change = { body, tags: tagsIn(body) };
+      const change = { body, tags: tagsIn(body), words: wordsIn(body, ...(p.poll?.options || [])) };
       await fb.updateDoc(fb.doc(fb.db, "posts", id), { ...change, editedAt: fb.serverTimestamp() });
       const now = new Date();
       cachedPosts(id).forEach((c) => Object.assign(c, change, { editedAt: { toDate: () => now } }));
@@ -2998,10 +3887,16 @@ async function copyLink(postId) {
   }
 }
 
-async function toggleLike(btn) {
+// One at a time, like follows: each like counts on from the one before it.
+let likeQueue = Promise.resolve();
+function toggleLike(btn) {
   if (btn.dataset.busy) return;
+  btn.dataset.busy = "1";
+  likeQueue = likeQueue.then(() => me && changeLike(btn));
+}
+async function changeLike(btn) {
   if (!btn.classList.contains("liked")) {
-    try { checkMayAct(); } catch (e) { return fail(e); }
+    try { checkMayAct(); } catch (e) { delete btn.dataset.busy; return fail(e); }
   }
   const { doc, writeBatch, serverTimestamp, increment, db } = fb;
   const postId = btn.dataset.like;
@@ -3017,12 +3912,13 @@ async function toggleLike(btn) {
     btn.setAttribute("aria-pressed", String(liked));
     setCount(btn, count, "like");
   };
-  btn.dataset.busy = "1";
   show(!wasLiked, before + (wasLiked ? -1 : 1));
   try {
+    const addTurn = wasLiked ? null : await takeTurn("like", likeRef.id);
     // The like and the counter change are one write; the rules check they match.
     const write = async (withNotice) => {
       const batch = writeBatch(db);
+      addTurn?.(batch);
       if (wasLiked) batch.delete(likeRef);
       else batch.set(likeRef, { postId, uid: me.id, createdAt: serverTimestamp() });
       batch.update(doc(db, "posts", postId), { likeCount: increment(wasLiked ? -1 : 1) });
@@ -3087,6 +3983,58 @@ async function deleteComment(commentId) {
   }
 }
 
+function openReplyEditor(commentId) {
+  const c = commentCache.get(commentId);
+  openSheet({
+    title: "Edit reply", submit: "Save changes", intro: "It will be marked as edited.",
+    fields: `<label for="edit-reply" class="visually-hidden">Your reply</label><textarea id="edit-reply" name="body" rows="4" maxlength="1000">${escapeHTML(c.body)}</textarea>`,
+    run: async (form) => {
+      const body = form.body.replace(/\r\n/g, "\n").trim();
+      if (!body) throw new Notice("A reply needs some words. To take it down, delete it.");
+      if (body === c.body) return;
+      checkMayAct();
+      checkFilter(body);
+      await fb.updateDoc(fb.doc(fb.db, "posts", c.postId, "comments", commentId), { body, editedAt: fb.serverTimestamp() });
+      Object.assign(c, { body, editedAt: new Date() });
+      loadComments(c.postId);
+      toast("Changes saved");
+    }
+  });
+}
+// Lets a held reply through: everyone can see it now.
+async function releaseReply(btn) {
+  const [postId, commentId] = btn.dataset.release.split("/");
+  btn.disabled = true;
+  try {
+    await fb.updateDoc(fb.doc(fb.db, "posts", postId, "comments", commentId), { held: false });
+    toast("Everyone can see that reply now");
+    loadComments(postId);
+  } catch (e) {
+    btn.disabled = false;
+    fail(e);
+  }
+}
+
+// A vote counts once, and can't be changed.
+async function castVote(btn) {
+  const [postId, choice] = btn.dataset.vote.split("/");
+  const buttons = $$(`[data-vote^="${postId}/"]`);
+  try {
+    checkMayAct();
+    const { doc, writeBatch, serverTimestamp, increment, db } = fb;
+    buttons.forEach((b) => (b.disabled = true));
+    const batch = writeBatch(db);
+    batch.set(doc(db, "votes", `${postId}_${me.id}`), { postId, uid: me.id, choice, createdAt: serverTimestamp() });
+    batch.update(doc(db, "posts", postId), { [`poll.counts.${choice}`]: increment(1) });
+    await batch.commit();
+    cachedPosts(postId).forEach((p) => { p.myVote = choice; p.poll.counts[choice] = (Number(p.poll.counts[choice]) || 0) + 1; });
+    redrawPost(postId);
+  } catch (e) {
+    buttons.forEach((b) => (b.disabled = false));
+    fail(e, "Your vote didn't count. Try again.");
+  }
+}
+
 const NO_REPLIES = `<p class="muted">No replies yet.</p>`;
 function dropComment(commentId) {
   const { postId } = commentCache.get(commentId);
@@ -3103,7 +4051,10 @@ async function loadComments(postId) {
   const { collection, query, orderBy, getDocs, db } = fb;
   try {
     const snap = await getDocs(query(collection(db, "posts", postId, "comments"), orderBy("createdAt")));
-    const comments = snap.docs.map((d) => ({ id: d.id, postId, ...d.data() })).filter((c) => !isHidden(c.authorId));
+    const postAuthor = postCache.get(postId)?.authorId;
+    // A held reply (from someone the post's author restricted) is only shown to the two of them.
+    const comments = safeDocs(snap).map((d) => ({ id: d.id, postId, ...d.data() }))
+      .filter((c) => !isHidden(c.authorId) && (!c.held || c.authorId === me.id || postAuthor === me.id));
     comments.forEach((c) => commentCache.set(c.id, c));
     await loadProfiles(comments.map((c) => c.authorId));
     list.innerHTML = comments.length
@@ -3111,13 +4062,15 @@ async function loadComments(postId) {
           const a = profiles.get(c.authorId) || { displayName: c.authorName, username: c.authorUsername };
           const when = toDate(c.createdAt);
           const link = `#/u/${encodeURIComponent(a.username)}`;
-          return `<div class="comment" data-comment-id="${c.id}">
+          const heldForMe = c.held && postAuthor === me.id && c.authorId !== me.id;
+          return `<div class="comment${heldForMe ? " held" : ""}" data-comment-id="${c.id}">
             <a href="${link}" tabindex="-1" aria-hidden="true">${avatar(a, "sm")}</a>
             <div class="comment-body">
               <div class="comment-meta"><a href="${link}" class="author-link"><strong>${escapeHTML(a.displayName)}</strong></a>
-                <time datetime="${when.toISOString()}">${timeAgo(when)}</time>
+                <time datetime="${when.toISOString()}">${timeAgo(when)}</time>${c.editedAt ? `<span class="edited">edited</span>` : ""}
                 <button class="comment-more" data-menu="comment/${c.id}" aria-haspopup="menu" aria-label="More for this reply" title="More">${icon("more")}</button>
               </div>
+              ${heldForMe ? `<p class="held-note">${icon("restrict")}Held back. Only you and @${escapeHTML(a.username)} can see it. <button class="text-button" data-release="${postId}/${c.id}">Show it to everyone</button></p>` : ""}
               <p>${richText(c.body)}</p>
               ${c.authorId === me.id ? "" : `<button class="reply-back" data-reply-to="${escapeHTML(a.username)}">Reply</button>`}
             </div>
@@ -3165,8 +4118,36 @@ async function changeFollow(btn) {
   const was = following.has(uid);
   const ref = doc(db, "follows", `${me.id}_${uid}`);
   const notifyRef = doc(db, "notifications", `follow_${me.id}_${uid}`);
+  const person = profiles.get(uid);
   btn.disabled = true;
   try {
+    // A private account: ask, or take back the asking.
+    if (!was && (person?.private || followAsked.has(uid))) {
+      const askRef = doc(db, "followRequests", `${me.id}_${uid}`);
+      const askNote = doc(db, "notifications", `followreq_${me.id}_${uid}`);
+      const asked = followAsked.has(uid);
+      if (asked) {
+        await deleteDoc(askRef);
+        deleteDoc(askNote).catch(() => {});
+        followAsked.delete(uid);
+      } else {
+        checkMayAct();
+        const addTurn = await takeTurn("follow", `ask_${uid}`);
+        const batch = writeBatch(db);
+        addTurn(batch);
+        batch.set(askRef, { from: me.id, to: uid, createdAt: serverTimestamp() });
+        batch.set(askNote, { type: "follow_request", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
+        await batch.commit();
+        followAsked.add(uid);
+      }
+      $$(`[data-follow="${uid}"]`).forEach((b) => {
+        b.textContent = followLabel(person || { id: uid, private: true });
+        b.classList.toggle("is-joined", !asked);
+        b.setAttribute("aria-pressed", String(!asked));
+      });
+      toast(asked ? "Request taken back." : `Asked. @${person?.username ?? ""} will decide.`);
+      return;
+    }
     if (was) {
       await deleteDoc(ref);
       deleteDoc(notifyRef).catch(() => {}); // it may already be gone
@@ -3184,7 +4165,7 @@ async function changeFollow(btn) {
     }
     if (was) following.delete(uid); else following.add(uid);
     $$(`[data-follow="${uid}"]`).forEach((b) => {
-      b.textContent = was ? "Follow" : "Following";
+      b.textContent = was ? followLabel(person || { id: uid }) : "Following";
       b.classList.toggle("is-joined", !was);
       b.setAttribute("aria-pressed", String(!was));
     });
@@ -3204,11 +4185,244 @@ async function changeFollow(btn) {
   }
 }
 
+
+/* ─── Private accounts ────────────────────────────────────────────────── */
+// Posts and replies from before private accounts and search have neither field,
+// so the feeds (which ask for private == false) leave them out. This adds them:
+// my own, once per device, or everyone's from the admins' Upkeep tab.
+async function upkeep(everyone = false, say = () => {}) {
+  const { collection, collectionGroup, query, where, orderBy, startAfter, limit, getDocs, getDoc, writeBatch, doc, db } = fb;
+  let done = 0;
+  const pages = async function* (base) {
+    let after = null;
+    for (;;) {
+      const snap = await getDocs(query(base, ...(everyone ? [] : [where("authorId", "==", me.id)]), orderBy("createdAt"), ...(after ? [startAfter(after)] : []), limit(300)));
+      if (!snap.docs.length) return;
+      yield snap.docs;
+      after = snap.docs.at(-1);
+    }
+  };
+  for await (const docs of pages(collection(db, "posts"))) {
+    const old = docs.filter((d) => !("private" in d.data()));
+    if (!old.length) continue;
+    const batch = writeBatch(db);
+    old.forEach((d) => batch.update(d.ref, { private: false, words: wordsIn(d.data().body || "", ...(d.data().poll?.options || [])) }));
+    await batch.commit();
+    done += old.length;
+    say(`${done} so far…`);
+  }
+  const privacy = new Map(); // post id -> its privacy, or null if I can't see it
+  for await (const docs of pages(collectionGroup(db, "comments"))) {
+    const old = docs.filter((d) => !("private" in d.data()));
+    for (const d of old) {
+      const postId = d.ref.parent.parent.id;
+      if (!privacy.has(postId)) privacy.set(postId, await getDoc(doc(db, "posts", postId)).then((p) => (p.exists() ? p.data().private === true : null), () => null));
+    }
+    const ready = old.filter((d) => privacy.get(d.ref.parent.parent.id) !== null);
+    for (let i = 0; i < ready.length; i += 15) { // each one's check reads its post
+      const batch = writeBatch(db);
+      ready.slice(i, i + 15).forEach((d) => batch.update(d.ref, { private: privacy.get(d.ref.parent.parent.id) }));
+      await batch.commit();
+      done += Math.min(15, ready.length - i);
+      say(`${done} so far…`);
+    }
+  }
+  return done;
+}
+function upkeepMine() {
+  const key = `rune-upkeep-1-${me.id}`;
+  try { if (localStorage.getItem(key)) return; } catch { return; }
+  upkeep().then(() => { try { localStorage.setItem(key, "1"); } catch { /* private window */ } }, console.error);
+}
+
+// People asking to follow me, with Approve and Decline. Shown in Settings and
+// on the Notifications page while my account is private.
+function followAsksHTML() {
+  const asks = [...followAsks].map((id) => profiles.get(id)).filter(Boolean);
+  if (!followAsks.size) return `<h3>Follow requests</h3><p class="muted">Nobody's waiting.</p>`;
+  return `<h3>Follow requests</h3>${asks.map((p) => personRow(p, false,
+    `<button class="outline-button" data-follow-answer="approve/${p.id}">Approve</button><button class="text-button" data-follow-answer="decline/${p.id}">Decline</button>`).replace(followButton(p), "")).join("")}`;
+}
+async function answerFollow(action, uid) {
+  const { doc, writeBatch, deleteDoc, serverTimestamp, db } = fb;
+  const askRef = doc(db, "followRequests", `${uid}_${me.id}`);
+  const name = `@${profiles.get(uid)?.username ?? ""}`;
+  try {
+    if (action === "approve") {
+      const batch = writeBatch(db);
+      batch.set(doc(db, "follows", `${uid}_${me.id}`), { followerId: uid, followingId: me.id, createdAt: serverTimestamp() });
+      batch.delete(askRef);
+      batch.set(doc(db, "notifications", `followok_${me.id}_${uid}`), { type: "follow_ok", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
+      await batch.commit();
+      toast(`${name} follows you now.`);
+    } else {
+      await deleteDoc(askRef);
+      toast("Declined. They aren't told.");
+    }
+    deleteDoc(doc(db, "notifications", `followreq_${uid}_${me.id}`)).catch(() => {});
+    followAsks.delete(uid);
+    renderPage(window.scrollY);
+  } catch (e) {
+    fail(e, "That didn't go through. Try again.");
+  }
+}
+async function setPrivate(box) {
+  box.disabled = true;
+  try {
+    await fb.updateDoc(fb.doc(fb.db, "users", me.id), { private: box.checked });
+    me.private = box.checked;
+    profiles.set(me.id, me);
+    toast(box.checked
+      ? "Your account is private. New posts are for your followers. Earlier ones stay as they were until you change them below."
+      : "Your account is public. New posts are for everyone.");
+    renderPage(window.scrollY);
+  } catch (e) {
+    box.checked = !box.checked;
+    fail(e, "That didn't save. Try again.");
+  } finally {
+    box.disabled = false;
+  }
+}
+// Changes every post I've written, and the replies under them, to private or public.
+// My replies on other people's posts follow those posts, not me.
+async function setPostsPrivacy(btn, value) {
+  const { collection, query, where, getDocs, writeBatch, db } = fb;
+  const label = value ? "Make all my posts private" : "Make all my posts public";
+  if (!confirmed(btn, value ? "Make every post private?" : "Make every post public?")) return;
+  btn.disabled = true;
+  btn.textContent = "Working on it…";
+  try {
+    const mine = await getDocs(query(collection(db, "posts"), where("authorId", "==", me.id)));
+    const changing = mine.docs.filter((d) => d.data().private !== value);
+    for (let i = 0; i < changing.length; i += 400) {
+      const batch = writeBatch(db);
+      changing.slice(i, i + 400).forEach((d) => batch.update(d.ref, { private: value }));
+      await batch.commit();
+    }
+    // The replies under them (each checked against its post, so they go after the posts).
+    for (const post of mine.docs.filter((d) => d.data().commentCount)) {
+      const replies = (await getDocs(collection(db, "posts", post.id, "comments"))).docs.filter((d) => d.data().private !== value);
+      for (let i = 0; i < replies.length; i += 15) { // each reply's check reads its post
+        const batch = writeBatch(db);
+        replies.slice(i, i + 15).forEach((d) => batch.update(d.ref, { private: value }));
+        await batch.commit();
+      }
+    }
+    toast(changing.length ? `${plural(changing.length, "post")} changed.` : "They already were.");
+  } catch (e) {
+    fail(e, "Some didn't change. Try again.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+/* ─── Friends ─────────────────────────────────────────────────────────── */
+// Friendship goes both ways: one asks, the other accepts. Asking shares the
+// "follow" limit, and waits in the same queue as follows.
+function changeFriend(action, uid) {
+  followQueue = followQueue.then(() => me && doFriend(action, uid));
+  return followQueue;
+}
+async function doFriend(action, uid) {
+  const { doc, writeBatch, deleteDoc, serverTimestamp, db } = fb;
+  const name = `@${profiles.get(uid)?.username ?? ""}`;
+  const request = (from, to) => doc(db, "friendRequests", `${from}_${to}`);
+  const note = (id) => doc(db, "notifications", id);
+  const forget = (id) => deleteDoc(note(id)).catch(() => {}); // it may already be gone
+  // Writes with a notification, or without one if an old one is in the way.
+  const commit = async (build, noticeId, notice) => {
+    const write = async (withNotice) => {
+      const batch = writeBatch(db);
+      build(batch);
+      if (withNotice) batch.set(note(noticeId), { ...notice, actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
+      await batch.commit();
+    };
+    await write(true).catch((e) => (e.code === "permission-denied" ? write(false) : Promise.reject(e)));
+  };
+  try {
+    if (action === "ask" && friendsIn.has(uid)) action = "accept"; // they asked first
+    if (action === "ask") {
+      checkMayAct();
+      const addTurn = await takeTurn("follow", `friend_${uid}`);
+      await commit((b) => { addTurn(b); b.set(request(me.id, uid), { from: me.id, to: uid, createdAt: serverTimestamp() }); }, `friendreq_${me.id}_${uid}`, { type: "friend_request" });
+      friendsOut.add(uid);
+      toast(`Friend request sent to ${name}`);
+    } else if (action === "accept") {
+      checkMayAct();
+      await commit((b) => {
+        b.delete(request(uid, me.id));
+        if (friendsOut.has(uid)) b.delete(request(me.id, uid));
+        b.set(doc(db, "friends", pairId(me.id, uid)), { members: [me.id, uid].sort(), createdAt: serverTimestamp() });
+      }, `friend_${me.id}_${uid}`, { type: "friend" });
+      friendsIn.delete(uid);
+      friendsOut.delete(uid);
+      friends.add(uid);
+      forget(`friendreq_${uid}_${me.id}`);
+      toast(`You and ${name} are friends`);
+    } else if (action === "decline") {
+      await deleteDoc(request(uid, me.id));
+      friendsIn.delete(uid);
+      forget(`friendreq_${uid}_${me.id}`);
+      toast("Declined. They aren't told.");
+    } else if (action === "cancel") {
+      await deleteDoc(request(me.id, uid));
+      friendsOut.delete(uid);
+      forget(`friendreq_${me.id}_${uid}`);
+      toast("Friend request taken back");
+    } else if (action === "remove") {
+      await deleteDoc(doc(db, "friends", pairId(me.id, uid)));
+      friends.delete(uid);
+      forget(`friend_${me.id}_${uid}`);
+      forget(`friend_${uid}_${me.id}`);
+      toast(`You and ${name} are no longer friends`);
+    }
+    setBadge("friends", friendsIn.size);
+    if (["u", "friends", "notifications"].includes(currentRoute().section)) renderPage(window.scrollY);
+  } catch (e) {
+    fail(e, "That didn't go through. Try again.");
+  }
+}
+function friendAction(btn) {
+  const [action, uid] = btn.dataset.friend.split("/");
+  if (action === "remove" && !confirmed(btn, "Unfriend?")) return;
+  if (action === "cancel" && !confirmed(btn, "Take it back?")) return;
+  btn.disabled = true;
+  changeFriend(action, uid).finally(() => btn.isConnected && (btn.disabled = false));
+}
+function friendButton(person) {
+  if (person.id === me.id || blocked.has(person.id)) return "";
+  const [action, label] = friends.has(person.id) ? ["remove", "Friends"] : friendsIn.has(person.id) ? ["accept", "Accept request"]
+    : friendsOut.has(person.id) ? ["cancel", "Requested"] : ["ask", "Add friend"];
+  return `<button class="outline-button friend-button${action === "remove" ? " is-joined" : ""}" data-friend="${action}/${person.id}">${icon("friends")}<span>${label}</span></button>`;
+}
+
+async function renderFriends() {
+  const incoming = [...friendsIn].filter((id) => !blocked.has(id));
+  const outgoing = [...friendsOut];
+  const mine = [...friends];
+  await loadProfiles([...incoming, ...outgoing, ...mine]);
+  const rows = (ids, actions) => ids.map((id) => profiles.get(id)).filter(Boolean)
+    .sort((a, b) => a.displayName.localeCompare(b.displayName))
+    .map((p) => personRow(p, true, actions(p))).join("");
+  return `${pageHead("Friends", "Friendship goes both ways: one of you asks, the other accepts. Friends can always message each other, and can reply where a post is for friends.")}
+    <section class="friends-section"><h2 class="section-title">Asking to be your friend${incoming.length ? ` <span class="count">${incoming.length}</span>` : ""}</h2>
+      ${incoming.length ? `<div class="people-list">${rows(incoming, (p) => `<button class="outline-button is-joined" data-friend="accept/${p.id}">Accept</button><button class="text-button" data-friend="decline/${p.id}">Decline</button>`)}</div>` : `<p class="muted">Nobody right now.</p>`}
+    </section>
+    <section class="friends-section"><h2 class="section-title">Your friends${mine.length ? ` <span class="count">${mine.length}</span>` : ""}</h2>
+      ${mine.length ? `<div class="people-list">${rows(mine, (p) => `<a class="text-button" href="#/dms/${encodeURIComponent(p.username)}">Message</a>`)}</div>`
+        : `<p class="muted">No friends yet. Open someone's profile and press Add friend.</p>`}
+    </section>
+    ${outgoing.length ? `<section class="friends-section"><h2 class="section-title">Waiting on them</h2><div class="people-list">${rows(outgoing, (p) => `<button class="text-button" data-friend="cancel/${p.id}">Take back</button>`)}</div></section>` : ""}`;
+}
+
 /* ─── Menus ───────────────────────────────────────────────────────────── */
 // One shared menu. data-menu="post/<id>", "comment/<id>" or "person/<id>".
 let menuItems = [];
 function menuFor(kind, id) {
   if (Object.hasOwn(hall.MENUS, kind)) return hall.MENUS[kind](id).filter(Boolean);
+  if (kind === "dm") return dmMenu(id);
+  if (kind === "group") return groupMenu(id);
   const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : null;
   const person = kind === "person" ? profiles.get(id) : what && authorOf(what);
   if (!person) return [];
@@ -3225,17 +4439,25 @@ function menuFor(kind, id) {
         { icon: "pin", label: pinned ? "Unpin from profile" : "Pin to profile", run: () => setPinned(pinned ? "" : id) }
       );
     }
+    if (kind === "comment") items.push({ icon: "pen", label: "Edit reply", run: () => openReplyEditor(id) });
     if (kind !== "person") items.push({ icon: "trash", label: `Delete ${noun}`, confirm: "Delete it for good", danger: true, run: () => (kind === "post" ? deletePost(id) : deleteComment(id)) });
     return items;
+  }
+  if (kind === "person" && !blocked.has(person.id)) {
+    if (friends.has(person.id)) items.push({ icon: "friends", label: `Unfriend ${at}`, confirm: "Yes, unfriend", danger: true, run: () => changeFriend("remove", person.id) });
+    else if (friendsIn.has(person.id)) items.push({ icon: "friends", label: `Accept ${at}'s friend request`, run: () => changeFriend("accept", person.id) });
+    else if (friendsOut.has(person.id)) items.push({ icon: "friends", label: "Cancel friend request", run: () => changeFriend("cancel", person.id) });
+    else items.push({ icon: "friends", label: `Add ${at} as a friend`, run: () => changeFriend("ask", person.id) });
   }
   items.push(
     { icon: "flag", label: kind === "person" ? `Report ${at}` : `Report this ${noun}`, run: () => openReport(kind, id) },
     muted.has(person.id) ? { icon: "unmute", label: `Unmute ${at}`, run: () => setSafety("unmute", person.id) } : { icon: "mute", label: `Mute ${at}`, run: () => setSafety("mute", person.id) },
+    restricted.has(person.id) ? { icon: "restrict", label: `Unrestrict ${at}`, run: () => setSafety("unrestrict", person.id) } : { icon: "restrict", label: `Restrict ${at}`, run: () => setSafety("restrict", person.id) },
     blocked.has(person.id) ? { icon: "block", label: `Unblock ${at}`, run: () => setSafety("unblock", person.id) } : { icon: "block", label: `Block ${at}`, confirm: `Yes, block ${at}`, danger: true, run: () => setSafety("block", person.id) }
   );
   if (isModerator) {
     if (kind !== "person") items.push({ icon: "shield", label: `Remove this ${noun}`, danger: true, run: () => openRemoval(kind, id) });
-    items.push({ icon: "shield", label: `Suspend ${at}`, danger: true, run: () => openSuspension(person) });
+    if (!ADMINS.includes(person.id)) items.push({ icon: "shield", label: `Suspend ${at}`, danger: true, run: () => openSuspension(person) });
   }
   return items;
 }
@@ -3317,13 +4539,15 @@ const radios = (name, options) => `<fieldset class="radio-list"><legend class="v
 
 /* ─── Reporting, blocking, muting ─────────────────────────────────────── */
 function openReport(kind, id) {
-  const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : kind === "person" ? null : hall.reported(kind, id);
+  const dm = kind === "dm" && openThread?.msgs.get(id);
+  const what = kind === "post" ? postCache.get(id) : kind === "comment" ? commentCache.get(id) : kind === "person" ? null
+    : dm ? { authorId: dm.senderId, body: dm.body || "", postId: openThread.cid } : hall.reported(kind, id);
   const targetUid = kind === "person" ? id : what.authorId;
   const person = profiles.get(targetUid) || authorOf(what);
-  const noun = { post: "this post", comment: "this reply", message: "this message", community: "this community", person: `@${escapeHTML(person.username)}` }[kind];
+  const noun = { post: "this post", comment: "this reply", message: "this message", dm: "this message", community: "this community", person: `@${escapeHTML(person.username)}` }[kind];
   openSheet({
     title: `Report ${noun}`,
-    intro: `One of RUNE's moderators will read it. @${escapeHTML(person.username)} won't be told who sent it.`,
+    intro: kind === "dm" ? `One of RUNE's moderators will read this message, and only this one. @${escapeHTML(person.username)} won't be told who sent it.` : `One of RUNE's moderators will read it. @${escapeHTML(person.username)} won't be told who sent it.`,
     fields: `${radios("reason", REASONS)}<label for="report-details">Anything that would help <span class="muted">(optional)</span></label><textarea id="report-details" name="details" rows="3" maxlength="1000"></textarea>`,
     submit: "Send report",
     run: async ({ reason, details }) => {
@@ -3362,30 +4586,42 @@ const safetyList = (title, ids, action, label, none) => {
     : `<p class="muted">${none}</p>`}`;
 };
 
-// what: "block", "unblock", "mute" or "unmute".
+// what: "block", "unblock", "mute", "unmute", "restrict" or "unrestrict".
+const SAFETY = {
+  block: { col: "blocks", set: () => blocked, data: (uid) => ({ blockerId: me.id, blockedId: uid }) },
+  mute: { col: "mutes", set: () => muted, data: (uid) => ({ muterId: me.id, mutedId: uid }) },
+  restrict: { col: "restricts", set: () => restricted, data: (uid) => ({ restricterId: me.id, restrictedId: uid }) }
+};
 async function setSafety(what, uid, btn) {
   const { doc, getDoc, writeBatch, serverTimestamp, db } = fb;
   const on = !what.startsWith("un");
-  const isBlock = what.endsWith("block");
-  const set = isBlock ? blocked : muted;
+  const kind = what.replace(/^un/, "");
+  const spec = SAFETY[kind];
   const name = `@${profiles.get(uid)?.username ?? ""}`;
   if (btn) btn.disabled = true;
   try {
     const batch = writeBatch(db);
-    const ref = doc(db, isBlock ? "blocks" : "mutes", `${me.id}_${uid}`);
+    const ref = doc(db, spec.col, `${me.id}_${uid}`);
     if (!on) batch.delete(ref);
-    else batch.set(ref, isBlock ? { blockerId: me.id, blockedId: uid, createdAt: serverTimestamp() } : { muterId: me.id, mutedId: uid, createdAt: serverTimestamp() });
-    if (on && isBlock) { // a block ends any follow between the two
+    else batch.set(ref, { ...spec.data(uid), createdAt: serverTimestamp() });
+    if (on && kind === "block") { // a block ends any follow, friendship or friend request between the two
       const theirs = doc(db, "follows", `${uid}_${me.id}`);
       if (following.has(uid)) batch.delete(doc(db, "follows", `${me.id}_${uid}`));
       if ((await getDoc(theirs)).exists()) batch.delete(theirs);
+      if (friends.has(uid)) batch.delete(doc(db, "friends", pairId(me.id, uid)));
+      if (friendsOut.has(uid)) batch.delete(doc(db, "friendRequests", `${me.id}_${uid}`));
+      if (friendsIn.has(uid)) batch.delete(doc(db, "friendRequests", `${uid}_${me.id}`));
     }
     await batch.commit();
-    on ? set.add(uid) : set.delete(uid);
-    if (on && isBlock) following.delete(uid);
+    on ? spec.set().add(uid) : spec.set().delete(uid);
+    if (on && kind === "block") [following, friends, friendsOut, friendsIn].forEach((set) => set.delete(uid));
+    setBadge("friends", friendsIn.size);
     exploreCache = null;
     updateMessageBadge();
-    toast({ block: `${name} is blocked`, unblock: `${name} is unblocked`, mute: `${name} is muted. They won't know.`, unmute: `${name} is back in your feed` }[what]);
+    toast({
+      block: `${name} is blocked`, unblock: `${name} is unblocked`, mute: `${name} is muted. They won't know.`, unmute: `${name} is back in your feed`,
+      restrict: `${name} is restricted. They won't know.`, unrestrict: `${name} is no longer restricted`
+    }[what]);
     renderPage(window.scrollY);
   } catch (e) {
     if (btn) btn.disabled = false;
@@ -3399,7 +4635,9 @@ async function setSafety(what, uid, btn) {
 const ACTIONS = {
   remove_post: "Removed a post by", restore_post: "Put back a post by", remove_comment: "Removed a reply by", restore_comment: "Put back a reply by",
   remove_message: "Removed a message by", remove_community: "Took down a community run by",
-  suspend: "Suspended", unsuspend: "Lifted the suspension of", dismiss_report: "Took no action on a report about", reopen_report: "Reopened a report about"
+  suspend: "Suspended", unsuspend: "Lifted the suspension of", dismiss_report: "Took no action on a report about", reopen_report: "Reopened a report about",
+  close_appeal: "Answered an appeal from", add_mod: "Made a moderator:", remove_mod: "Stopped this person moderating:",
+  add_channel: "Made a channel", remove_channel: "Deleted a channel", set_filter: "Changed the word filter"
 };
 function logAction(batch, action, { targetId, targetUid, postId = "", reportId = "", reason }) {
   const { doc, collection, serverTimestamp, db } = fb;
@@ -3497,13 +4735,107 @@ function moderate(btn) {
   else if (what === "dismiss") ask("Close without action", "Close report", "Report closed", report("dismiss_report"));
   else if (what === "reopen") ask("Reopen this report", "Reopen", "Back in the queue", report("reopen_report"));
   else if (what === "lift") ask("Lift this suspension", "Lift it", "Suspension lifted", (reason) => setSuspension(id, 0, reason));
+  else if (what === "appealLift") ask("Lift the suspension", "Lift it", "Suspension lifted, appeal answered", (reason) => answerAppeal(id, reason, true));
+  else if (what === "appealKeep") ask("Keep the suspension", "Send answer", "Appeal answered", (reason) => answerAppeal(id, reason, false));
   else ask("Put it back", "Put it back", "It's back, as it was", (reason) => restoreContent(what === "restorePost" ? "post" : "comment", id, reason));
 }
 
-const MOD_TABS = { reports: "Reports", closed: "Closed", removed: "Removed", suspended: "Suspended", log: "Log" };
+// An appeal is answered with a reason they'll read; lifting also ends the suspension, in one write.
+async function answerAppeal(uid, reason, lift) {
+  const { doc, writeBatch, serverTimestamp, db } = fb;
+  const batch = writeBatch(db);
+  logAction(batch, "close_appeal", { targetId: uid, targetUid: uid, reason });
+  if (lift) {
+    const actionId = logAction(batch, "unsuspend", { targetId: uid, targetUid: uid, reason });
+    batch.set(doc(db, "suspensions", uid), { active: false, until: null, reason: reason.trim(), actionId, at: serverTimestamp() });
+  }
+  batch.update(doc(db, "appeals", uid), { status: "closed", response: reason.trim(), handledBy: me.id, handledAt: serverTimestamp() });
+  await batch.commit();
+}
+
+/* ─── Admin: the team, channels and the word filter ───────────────────── */
+async function adminAction(btn) {
+  const [what, id] = btn.dataset.admin.split("/");
+  const { doc, writeBatch, db } = fb;
+  if (what === "upkeep") {
+    btn.disabled = true;
+    try {
+      const n = await upkeep(true, (text) => (btn.textContent = text));
+      toast(n ? `Done: ${plural(n, "post and reply", "posts and replies")} brought up to date.` : "Done. Nothing needed it.");
+    } catch (e) {
+      fail(e, "Upkeep stopped part way. Run it again to carry on.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Run upkeep";
+    }
+    return;
+  }
+  if (!confirmed(btn, what === "removeMod" ? "Stop them moderating?" : "Delete it?")) return;
+  btn.disabled = true;
+  try {
+    const batch = writeBatch(db);
+    if (what === "removeMod") {
+      logAction(batch, "remove_mod", { targetId: id, targetUid: id, reason: "Removed from the team by an admin" });
+      batch.delete(doc(db, "moderators", id));
+    } else if (what === "removeChannel") {
+      logAction(batch, "remove_channel", { targetId: id, targetUid: "", reason: "Channel deleted by an admin" });
+      batch.delete(doc(db, "channels", id));
+    }
+    await batch.commit();
+    if (what === "removeChannel") await loadChannels();
+    toast(what === "removeMod" ? "They're no longer a moderator" : "Channel deleted. Its posts stay, without a channel.");
+    renderPage();
+  } catch (e) {
+    btn.disabled = false;
+    fail(e);
+  }
+}
+async function addModerator(form) {
+  const name = form.elements.username.value.trim().replace(/^@/, "").toLowerCase();
+  const person = await profileByUsername(name);
+  if (!person) throw new Notice(`There's no @${name} on RUNE.`);
+  if (ADMINS.includes(person.id)) throw new Notice("Admins moderate already.");
+  const { doc, writeBatch, serverTimestamp, db } = fb;
+  const batch = writeBatch(db);
+  const actionId = logAction(batch, "add_mod", { targetId: person.id, targetUid: person.id, reason: form.elements.reason.value || "Added to the team" });
+  batch.set(doc(db, "moderators", person.id), { addedBy: me.id, at: serverTimestamp(), actionId });
+  await batch.commit();
+  toast(`@${person.username} is a moderator. They'll see Moderation next time they load RUNE.`);
+}
+async function addChannel(form) {
+  const f = form.elements;
+  const id = f.id.value.trim().toLowerCase(), name = f.name.value.trim();
+  if (!CHANNEL_ID_RE.test(id)) throw new Notice("The address is 2 to 24 lowercase letters and numbers.");
+  if (channels.some((c) => c.id === id)) throw new Notice("There's already a channel at that address.");
+  if (!name) throw new Notice("Give it a name.");
+  const { doc, writeBatch, serverTimestamp, db } = fb;
+  const batch = writeBatch(db);
+  logAction(batch, "add_channel", { targetId: id, targetUid: "", reason: `Made #/c/${id}` });
+  batch.set(doc(db, "channels", id), { name, description: f.description.value.trim().slice(0, 200), dye: DYES.includes(f.dye.value) ? f.dye.value : "iron", createdBy: me.id, createdAt: serverTimestamp() });
+  await batch.commit();
+  await loadChannels();
+  toast(`${name} is open`);
+}
+async function saveFilter(form) {
+  const words = [...new Set(form.elements.words.value.split(/[\n,]+/).map((w) => w.trim().toLowerCase().replace(/\s+/g, " ")).filter(Boolean))];
+  const bad = words.find((w) => !FILTER_WORD_RE.test(w));
+  if (bad) throw new Notice(`“${bad.slice(0, 40)}” can't go in the filter. Use letters, numbers, spaces, hyphens and apostrophes, up to 40 characters.`);
+  if (words.length > 300) throw new Notice("The filter holds up to 300 words.");
+  const { doc, writeBatch, serverTimestamp, db } = fb;
+  const batch = writeBatch(db);
+  logAction(batch, "set_filter", { targetId: "filter", targetUid: "", reason: words.length ? `${plural(words.length, "word")} filtered` : "Filter emptied" });
+  if (words.length) batch.set(doc(db, "settings", "filter"), { re: filterPattern(words), words, updatedBy: me.id, at: serverTimestamp() });
+  else batch.delete(doc(db, "settings", "filter"));
+  await batch.commit();
+  setFilter(words.length ? { words } : null);
+  toast(words.length ? "Filter saved" : "Filter emptied");
+}
+
+const MOD_TABS = { reports: "Reports", closed: "Closed", removed: "Removed", suspended: "Suspended", appeals: "Appeals", log: "Log" };
+const ADMIN_TABS = { team: "Team", channels: "Channels", filter: "Word filter", upkeep: "Upkeep" };
 async function renderModeration(tab = "reports") {
   if (!isModerator) return renderLost();
-  if (!MOD_TABS[tab]) tab = "reports";
+  if (!MOD_TABS[tab] && !(isAdmin && ADMIN_TABS[tab])) tab = "reports";
   const { collection, query, where, orderBy, limit, getDocs, db } = fb;
   const load = async (col, ...q) => (await getDocs(query(collection(db, col), ...q, limit(50)))).docs.map((d) => ({ id: d.id, ...d.data() }));
   const who = (uid) => { const p = profiles.get(uid); return p ? `<a class="text-button" href="#/u/${encodeURIComponent(p.username)}">@${escapeHTML(p.username)}</a>` : "someone"; };
@@ -3518,10 +4850,10 @@ async function renderModeration(tab = "reports") {
     await loadProfiles(rows.flatMap((x) => [x.reporterId, x.targetUid]));
     modReports = new Map(rows.map((x) => [x.id, x]));
     items = rows.map((x) => card(
-      `<strong>${REASONS[x.reason]}</strong> ${{ user: "Account:", post: "Post by", comment: "Reply by", message: "Community message by", community: "Community run by" }[x.targetType]} ${who(x.targetUid)}${x.postId && ["post", "comment"].includes(x.targetType) ? ` <a class="text-button" href="#/p/${encodeURIComponent(x.postId)}">Open post</a>` : ""}`,
+      `<strong>${REASONS[x.reason]}</strong> ${{ user: "Account:", post: "Post by", comment: "Reply by", message: "Community message by", community: "Community run by", dm: "Direct message from" }[x.targetType] || ""} ${who(x.targetUid)}${x.postId && ["post", "comment"].includes(x.targetType) ? ` <a class="text-button" href="#/p/${encodeURIComponent(x.postId)}">Open post</a>` : ""}`,
       x.excerpt, `Reported by ${who(x.reporterId)} ${when(x.createdAt)}${x.details ? `: ${escapeHTML(x.details)}` : ""}`,
       tab === "closed" ? `<span class="muted">${x.status === "actioned" ? "Acted on" : "No action"}</span>${button("reopen", x.id, "Reopen")}`
-        : `${x.targetType === "user" ? "" : button("remove", x.id, { post: "Remove post", comment: "Remove reply", message: "Remove message", community: "Take it down" }[x.targetType])}${button("suspend", x.id, "Suspend account")}${button("dismiss", x.id, "No action")}`));
+        : `${["user", "dm"].includes(x.targetType) ? "" : button("remove", x.id, { post: "Remove post", comment: "Remove reply", message: "Remove message", community: "Take it down" }[x.targetType])}${button("suspend", x.id, "Suspend account")}${button("dismiss", x.id, "No action")}`));
     none = tab === "reports" ? ["Nothing waiting", "New reports land here."] : ["Nothing closed yet", "Reports that have been dealt with are kept here."];
   } else if (tab === "removed") {
     const [posts, replies] = await Promise.all([load("removedPosts", where("status", "==", "removed")), load("removedComments", where("status", "==", "removed"))]);
@@ -3537,14 +4869,49 @@ async function renderModeration(tab = "reports") {
     await loadProfiles(rows.map((x) => x.id));
     items = rows.map((x) => card(`${who(x.id)} ${x.until ? `until ${toDate(x.until).toLocaleDateString(undefined, { dateStyle: "medium" })}` : "until it's lifted"}`, x.reason, "", button("lift", x.id, "Lift")));
     none = ["Nobody is suspended", "Long may it last."];
+  } else if (tab === "appeals") {
+    const rows = (await load("appeals", where("status", "==", "open"))).sort((a, b) => toDate(a.at) - toDate(b.at));
+    await loadProfiles(rows.map((x) => x.id));
+    items = rows.map((x) => card(`Appeal from ${who(x.id)} ${when(x.at)}`, x.text, "", `${button("appealLift", x.id, "Lift the suspension")}${button("appealKeep", x.id, "Keep it")}`));
+    none = ["No appeals waiting", "When a suspended person asks for another look, it's here."];
+  } else if (tab === "team") {
+    const rows = await load("moderators");
+    await loadProfiles([...ADMINS, ...rows.map((x) => x.id)]);
+    const admins = ADMINS.map((id) => card(`${who(id)} <span class="staff-badge">${icon("shield")}Admin</span>`, "", "Set in firestore.rules (adminIds) and ADMINS in app.js.", ""));
+    items = [...admins, ...rows.filter((x) => !ADMINS.includes(x.id)).map((x) => card(`${who(x.id)} <span class="muted">moderator</span>`, "", x.at ? `Added ${when(x.at)}` : "Added in the console", `<button class="outline-button danger" data-admin="removeMod/${x.id}">Remove</button>`))];
+    items.unshift(`<li class="mod-card"><form id="admin-add-mod" class="admin-form"><label for="add-mod-name">Make someone a moderator</label>
+      <div class="handle-input"><span>@</span><input id="add-mod-name" name="username" required maxlength="20" spellcheck="false" autocapitalize="none" placeholder="username"></div>
+      <input name="reason" maxlength="500" placeholder="Why (goes in the log)" aria-label="Why"><button class="primary" type="submit">Add to the team</button></form></li>`);
+    none = ["", ""];
+  } else if (tab === "channels") {
+    const made = channels.filter((c) => c.custom);
+    items = [`<li class="mod-card"><form id="admin-add-channel" class="admin-form"><label for="ch-name">Open a channel</label>
+      <input id="ch-name" name="name" required maxlength="40" placeholder="Name, e.g. Books">
+      <div class="handle-input"><span>#/c/</span><input name="id" required maxlength="24" pattern="[a-z0-9]{2,24}" placeholder="books" aria-label="Address" spellcheck="false" autocapitalize="none"></div>
+      <input name="description" maxlength="200" placeholder="One line about it" aria-label="Description">
+      <fieldset class="dye-pick"><legend>Colour</legend>${DYES.map((d, i) => `<label class="dye-${d}" title="${d}"><input type="radio" name="dye" value="${d}" ${i === 1 ? "checked" : ""}><span class="visually-hidden">${d}</span></label>`).join("")}</fieldset>
+      <button class="primary" type="submit">Open it</button></form></li>`,
+      ...made.map((c) => card(`${channelTile(c)} <a class="text-button" href="#/c/${c.id}">${escapeHTML(c.name)}</a> <span class="muted">${plural(c.members, "member")}</span>`, c.description, "", `<button class="outline-button danger" data-admin="removeChannel/${c.id}">Delete</button>`))];
+    none = ["", ""];
+  } else if (tab === "upkeep") {
+    items = [`<li class="mod-card"><p class="mod-head"><strong>Search and privacy for older posts</strong></p>
+      <p>Posts and replies written before private accounts and word search need two fields added, or they stay out of feeds and search. People's own browsers add them to their posts when they next sign in; this does everyone's at once. It's safe to run more than once, and only touches posts that still need it.</p>
+      <div class="mod-actions"><button class="outline-button" data-admin="upkeep/all">Run upkeep</button></div></li>`];
+    none = ["", ""];
+  } else if (tab === "filter") {
+    items = [`<li class="mod-card"><form id="admin-filter" class="admin-form"><label for="filter-words">Filtered words</label>
+      <p class="field-hint">One per line, or separated by commas. Posts, replies and edits that use one as a whole word are refused, for everyone. Letters, numbers, spaces, hyphens and apostrophes only. Empty it to switch the filter off.</p>
+      <textarea id="filter-words" name="words" rows="10">${escapeHTML(filterWords.join("\n"))}</textarea>
+      <button class="primary" type="submit">Save filter</button></form></li>`];
+    none = ["", ""];
   } else {
     const rows = await load("modActions", orderBy("at", "desc"));
     await loadProfiles(rows.flatMap((x) => [x.modId, x.targetUid]));
-    items = rows.map((x) => card(`<strong>${ACTIONS[x.action]}</strong> ${who(x.targetUid)}`, "", `${who(x.modId)} ${when(x.at)}: ${escapeHTML(x.reason)}`, ""));
+    items = rows.map((x) => card(`<strong>${ACTIONS[x.action] || escapeHTML(x.action)}</strong> ${x.targetUid ? who(x.targetUid) : escapeHTML(x.targetId)}`, "", `${who(x.modId)} ${when(x.at)}: ${escapeHTML(x.reason)}`, ""));
     none = ["The log is empty", "Every decision is recorded here, with its reason."];
   }
   return `${pageHead("Moderation", "Read it twice, decide once. Everything here can be undone except the log.")}
-    <nav class="feed-tabs" aria-label="Moderation">${Object.entries(MOD_TABS).map(([k, label]) => `<a class="feed-tab${k === tab ? " active" : ""}" href="#/moderation/${k}"${k === tab ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
+    <nav class="feed-tabs" aria-label="Moderation">${Object.entries({ ...MOD_TABS, ...(isAdmin ? ADMIN_TABS : {}) }).map(([k, label]) => `<a class="feed-tab${k === tab ? " active" : ""}" href="#/moderation/${k}"${k === tab ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
     ${items.length ? `<ul class="mod-list">${items.join("")}</ul>` : empty(...none, "general")}`;
 }
 
@@ -3552,7 +4919,8 @@ boot();
 
 // For communities.js. These are live: me, fb and the rest always have their current value there.
 export {
+  conversations, startRinging, stopRinging,
   $, $$, DYES, GONE, Notice, SOUNDS, avatar, blocked, chatBox, checkMayAct, clock, currentRoute, dayHTML, deleteMedia, dropChatFiles, empty, escapeHTML,
   fail, fb, go, icon, isHidden, isModerator, loadProfiles, loading, logAction, me, mediaHTML, muted, namesIn, openReport, openSheet, openSuspension, pageHead, pageUnsubs,
-  patchList, plural, profileByUsername, profiles, reasonField, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
+  patchList, plural, profileByUsername, profiles, reasonField, SAFE_ID, safeDocs, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
 };
