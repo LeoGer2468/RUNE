@@ -388,6 +388,34 @@ function setTheme(pref) {
 darkQuery.addEventListener("change", () => applyTheme());
 applyTheme();
 
+// Font and text size: this person's screen only. theme.js holds the list
+// (window.RUNE_TYPE) and applies it before first paint.
+function typePref() {
+  const d = document.documentElement.dataset;
+  return { font: d.font || "rune", size: d.size || "default" };
+}
+function typeSettingsHTML() {
+  const { font, size } = typePref();
+  const { fonts, sizes } = window.RUNE_TYPE;
+  return `<fieldset class="font-pick"><legend>Font</legend>
+      ${fonts.map(([id, label, stack]) => `<label><input type="radio" name="font" value="${id}" ${font === id ? "checked" : ""}><span${stack ? ` style='font-family:${stack}'` : ""}><b aria-hidden="true">Aa</b>${label}</span></label>`).join("")}
+    </fieldset>
+    <p class="field-hint">Changes how RUNE looks on your screen only.</p>
+    <fieldset class="segmented size-pick"><legend class="visually-hidden">Text size</legend>
+      ${sizes.map(([id, label]) => `<label><input type="radio" name="size" value="${id}" ${size === id ? "checked" : ""}><span>${label}</span></label>`).join("")}
+    </fieldset>`;
+}
+function setType(font, size) {
+  const applied = window.runeApplyType(font, size);
+  try {
+    localStorage.setItem("rune-font", applied.font);
+    localStorage.setItem("rune-size", applied.size);
+  } catch { /* private window: applies until reload */ }
+  $$('input[name="font"]').forEach((i) => (i.checked = i.value === applied.font));
+  $$('input[name="size"]').forEach((i) => (i.checked = i.value === applied.size));
+  return applied;
+}
+
 /* ─── Boot ────────────────────────────────────────────────────────────── */
 async function boot() {
   const cfg = window.RUNE_CONFIG || {};
@@ -2800,6 +2828,7 @@ async function renderSettings() {
     <fieldset class="segmented"><legend class="visually-hidden">Theme</legend>
       ${[["system", "Match device"], ["light", "Light"], ["dark", "Dark"]].map(([v, label]) => `<label><input type="radio" name="theme" value="${v}" ${theme === v ? "checked" : ""}><span>${label}</span></label>`).join("")}
     </fieldset>
+    ${typeSettingsHTML()}
     <label class="check-row"><input type="checkbox" id="shortcuts-toggle" ${shortcutsOn() ? "checked" : ""}><span><strong>Keyboard shortcuts</strong><small>Press ? anywhere to see them.</small></span></label>
     <label class="check-row"><input type="checkbox" id="sounds-toggle" ${soundsOn() ? "checked" : ""}><span><strong>Sounds</strong><small>A short chime for new messages, notifications and requests, and a ring for calls. On this device only.</small></span></label>
   </section>
@@ -3929,6 +3958,8 @@ page.addEventListener("change", async (e) => {
     return addChatFiles(files);
   }
   if (e.target.name === "theme") return setTheme(e.target.value);
+  if (e.target.name === "font") return setType(e.target.value, typePref().size);
+  if (e.target.name === "size") return setType(typePref().font, e.target.value);
   if (e.target.id === "post-channel") return keepDraft();
   if (e.target.id === "shortcuts-toggle") return setShortcuts(e.target.checked);
   if (e.target.id === "sounds-toggle") {
