@@ -8,7 +8,7 @@ compatibility_date = "2025-06-01"
 PROJECT_ID = "rune-a1cac"
 ALLOWED_ORIGINS = "https://runeonline.web.app,https://runeonline.firebaseapp.com,https://rune-a1cac.web.app,https://rune-a1cac.firebaseapp.com,http://localhost:8000"
 # Your Cloudinary cloud name. It's public, and must match cloudName() in firestore.rules.
-CLOUDINARY_CLOUD_NAME = ""
+CLOUDINARY_CLOUD_NAME = "dhzrhmnho"
 # Firebase user ids (comma separated) who see credit usage and warnings in Settings.
 ADMIN_UIDS = "EeqbKVgXuoVOfPpO5EeSiFXJHH82"
 # Percent of the monthly credits at which to warn admins, and to pause uploads.

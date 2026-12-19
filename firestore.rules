@@ -18,7 +18,7 @@ service cloud.firestore {
     // Your Cloudinary cloud name (public). Must match CLOUDINARY_CLOUD_NAME in
     // worker/wrangler.toml. Until it's set, posts with photos or clips are refused.
     // '$off' means uploads are off: "$" can't match inside an address, so every file is refused.
-    function cloudName() { return '$off'; }
+    function cloudName() { return 'dhzrhmnho'; }
 
     // Must match CHANNELS in app.js.
     function channelIds() {

@@ -17,7 +17,7 @@ window.RUNE_CONFIG = {
   // in Cloudinary, e.g. "https://rune-media.<your-subdomain>.workers.dev".
   // Leave "" to turn uploads off. Never put Cloudinary keys here:
   // everyone can read this file.
-  mediaUrl: "",
+  mediaUrl: "https://rune-media.runeonline.workers.dev",
   // Shown on the Contact page and in the legal pages. Leave "" until there is an
   // address that someone reads.
   contactEmail: "",

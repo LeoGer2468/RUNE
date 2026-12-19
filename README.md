@@ -264,6 +264,6 @@ Passwords are handled by Firebase Authentication and never stored by this app. T
 - A poll's counts start at zero and change only with a vote, one per person. A friendship needs a request from the other person, deleted in the same write.
 - The site sends a Content-Security-Policy and other security headers (`firebase.json`). If you add a script, font or media host, add it there too. Inline scripts are refused, which is why the theme script is `theme.js`. Other sites are told only `runeonline.web.app`, never which page someone came from (`Referrer-Policy: strict-origin`, and `noreferrer` on links people post), and the browser refuses features RUNE never uses (location, payments, motion sensors, screen capture, USB and the rest). Camera and microphone are for calls only.
 - Profile songs can only point at Apple's or Spotify's servers (covers, links, previews), and games only at the ids in `gameOk()`.
-- Once the media Worker is deployed, narrow `https://*.workers.dev` in the policy's `connect-src` to its own address.
+- The policy's `connect-src` names the media Worker's own address. If the Worker moves, change it there as well as in `config.js`.
 
 **Deploy the rules and the site together** (`firebase deploy --only firestore,hosting`): the new app needs the new rules, and the new rules refuse some writes the old app made.
