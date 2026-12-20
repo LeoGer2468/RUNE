@@ -9,6 +9,7 @@ import {
   $, Notice, avatar, blocked, checkMayAct, conversations, escapeHTML, fail, fb, icon, loadProfiles, me, profiles,
   startRinging, stopRinging, takeTurn, toDate, toast
 } from "./app.js";
+import { announce } from "./push-client.js";
 
 // Public STUN servers only tell each browser its own public address.
 const ICE = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] };
@@ -186,6 +187,7 @@ export async function startCall(otherId, video) {
     batch.set(ref, { members: [me.id, otherId], caller: me.id, callee: otherId, video, status: "ringing", offer: { type: offer.type, sdp: offer.sdp }, createdAt: serverTimestamp() });
     addTurn(batch);
     await batch.commit();
+    announce({ kind: "call", id: ref.id });
     call.flush();
     listen();
     const mine = call;

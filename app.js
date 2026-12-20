@@ -3,7 +3,7 @@
 
 import { GAME_ICONS } from "./game-icons.js";
 import { popupsOn, setPopupsOn, showPopup, clearPopups } from "./popups.js";
-import { initPush, pushState, turnOnPush, turnOffPush, loadPushSettings, savePushSettings, syncQuiet, resyncDevice, forgetDevice, forgetAccount } from "./push-client.js";
+import { initPush, pushState, turnOnPush, turnOffPush, loadPushSettings, savePushSettings, syncQuiet, resyncDevice, forgetDevice, forgetAccount, announce } from "./push-client.js";
 
 const SDK = "https://www.gstatic.com/firebasejs/13.4.0";
 
@@ -2189,7 +2189,7 @@ document.addEventListener("play", (e) => {
 /* ─── Home ────────────────────────────────────────────────────────────── */
 // Home says once that RUNE has changed, until it's opened or dismissed.
 // Must match the first entry of UPDATES in pages.js.
-const LATEST_UPDATE = { id: "2026-12-20-a", date: "2026-12-20", title: "A mine of your own" };
+const LATEST_UPDATE = { id: "2026-12-20-b", date: "2026-12-20", title: "Popups and phone notifications" };
 const UPDATES_KEY = "rune-updates-seen";
 function updatesSeen() { try { return localStorage.getItem(UPDATES_KEY); } catch { return LATEST_UPDATE.id; } }
 function markUpdatesSeen() { try { localStorage.setItem(UPDATES_KEY, LATEST_UPDATE.id); } catch { /* private window */ } }
@@ -3789,6 +3789,7 @@ const sendGroupMessage = (form) => sendChat(form, async (body, attached) => {
   addTurn(batch);
   batch.update(convRef, { lastMessage: { body: body || wordless(attached), senderId: me.id, at: serverTimestamp() }, updatedAt: serverTimestamp(), [`readAt.${me.id}`]: serverTimestamp() });
   await batch.commit();
+  announce({ kind: "message", cid: form.dataset.group, mid: msgRef.id });
 });
 
 const sendMessage = (form) => sendChat(form, async (body, attached) => {
@@ -3815,6 +3816,7 @@ const sendMessage = (form) => sendChat(form, async (body, attached) => {
     const close = friends.has(otherId) || (await getDoc(doc(db, "follows", `${otherId}_${me.id}`))).exists();
     await write(!close).catch((e) => (close && e.code === "permission-denied" ? write(true) : Promise.reject(e)));
   }
+  announce({ kind: "message", cid, mid: msgRef.id });
   if (!existed && form.isConnected) watchThread(cid, profiles.get(otherId), renderToken);
 });
 
@@ -3910,6 +3912,7 @@ function openGroupInvite(cid) {
       if (!mayStartWith(person, followsMe)) throw new Notice(`@${escapeHTML(person.username)} doesn't take messages from you, so they can't be invited.`);
       try {
         await setDoc(doc(db, "groupInvites", `${cid}_${person.id}`), { cid, from: me.id, to: person.id, name: g.name, createdAt: serverTimestamp() });
+        announce({ kind: "invite", id: `${cid}_${person.id}` });
       } catch (e) {
         if (e.code === "permission-denied") throw new Notice(`@${escapeHTML(person.username)} can't be invited to this group.`);
         throw e;
@@ -4341,12 +4344,14 @@ page.addEventListener("submit", async (e) => {
         batch.set(ref, { authorId: me.id, authorUsername: me.username, authorName: me.displayName, body, createdAt: serverTimestamp(), private: postCache.get(postId)?.private === true, ...(held && { held: true }) });
         batch.update(doc(db, "posts", postId), { commentCount: increment(1), lastCommentId: ref.id });
         addTurn(batch);
-        if (!held && postAuthor && postAuthor !== me.id) {
+        const notify = !held && postAuthor && postAuthor !== me.id;
+        if (notify) {
           batch.set(doc(db, "notifications", `comment_${ref.id}`), {
             type: "comment", actorId: me.id, recipientId: postAuthor, postId, commentId: ref.id, read: false, createdAt: serverTimestamp()
           });
         }
         await batch.commit();
+        if (notify) announce({ kind: "notice", nid: `comment_${ref.id}` });
       };
       await write(false).catch(async (e) => {
         if (e.code !== "permission-denied" || !postAuthor || postAuthor === me.id) throw e;
@@ -4411,7 +4416,7 @@ const cachedPosts = (id) => new Set([postCache.get(id), exploreCache?.find((p) =
 async function tellPeople(body, { postId, commentId = "", quotedAuthor = "", told = [] }) {
   const { doc, setDoc, serverTimestamp, db } = fb;
   const done = new Set([me.id, ...told]);
-  const send = (id, notice) => setDoc(doc(db, "notifications", id), { ...notice, actorId: me.id, postId, read: false, createdAt: serverTimestamp() }).catch(() => {});
+  const send = (id, notice) => setDoc(doc(db, "notifications", id), { ...notice, actorId: me.id, postId, read: false, createdAt: serverTimestamp() }).then(() => announce({ kind: "notice", nid: id })).catch(() => {});
   if (quotedAuthor && !done.has(quotedAuthor)) {
     done.add(quotedAuthor);
     await send(`quote_${postId}`, { type: "quote", recipientId: quotedAuthor });
@@ -4508,6 +4513,7 @@ async function changeLike(btn) {
       batch.update(doc(db, "posts", postId), { likeCount: increment(wasLiked ? -1 : 1) });
       if (withNotice) batch.set(notifyRef, { type: "like", actorId: me.id, recipientId: postAuthor, postId, read: false, createdAt: serverTimestamp() });
       await batch.commit();
+      if (withNotice) announce({ kind: "notice", nid: notifyRef.id });
     };
     if (wasLiked) {
       await write(false);
@@ -4722,6 +4728,7 @@ async function changeFollow(btn) {
         batch.set(askRef, { from: me.id, to: uid, createdAt: serverTimestamp() });
         batch.set(askNote, { type: "follow_request", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
         await batch.commit();
+        announce({ kind: "notice", nid: askNote.id });
         followAsked.add(uid);
       }
       $$(`[data-follow="${uid}"]`).forEach((b) => {
@@ -4744,6 +4751,7 @@ async function changeFollow(btn) {
         batch.set(ref, { followerId: me.id, followingId: uid, createdAt: serverTimestamp() });
         if (withNotice) batch.set(notifyRef, { type: "follow", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
         await batch.commit();
+        if (withNotice) announce({ kind: "notice", nid: notifyRef.id });
       };
       await write(true).catch((e) => (e.code === "permission-denied" ? write(false) : Promise.reject(e)));
     }
@@ -4843,6 +4851,7 @@ async function answerFollow(action, uid) {
       batch.delete(askRef);
       batch.set(doc(db, "notifications", `followok_${me.id}_${uid}`), { type: "follow_ok", actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
       await batch.commit();
+      announce({ kind: "notice", nid: `followok_${me.id}_${uid}` });
       toast(`${name} follows you now.`);
     } else {
       await deleteDoc(askRef);
@@ -4926,6 +4935,7 @@ async function doFriend(action, uid) {
       build(batch);
       if (withNotice) batch.set(note(noticeId), { ...notice, actorId: me.id, recipientId: uid, read: false, createdAt: serverTimestamp() });
       await batch.commit();
+      if (withNotice) announce({ kind: "notice", nid: noticeId });
     };
     await write(true).catch((e) => (e.code === "permission-denied" ? write(false) : Promise.reject(e)));
   };

@@ -199,3 +199,41 @@ export function forgetDevice() {
 export function forgetAccount() {
   return forgetHere(() => call("DELETE", "/push/all"));
 }
+
+/* --- Announcing events -------------------------------------------------- */
+
+const THROTTLE = 20000; // messages in one chat reach the worker at most this often
+const chats = new Map(); // cid -> { last, timer, held }
+
+function sendEvent(event) {
+  try {
+    // Quiet when push isn't set up or nobody is signed in: call() fails, and that is fine.
+    call("POST", "/push", event).catch(() => {});
+  } catch { /* never reaches the caller */ }
+}
+
+// Tells the worker something was just written, so it can push it to phones.
+// Fire and forget: never throws, never waits. Messages in one chat go out at
+// most once per 20 s, with a trailing call carrying the latest one.
+export function announce(event) {
+  try {
+    if (!event || typeof event !== "object") return;
+    if (event.kind !== "message") return sendEvent(event);
+    const chat = chats.get(event.cid) || { last: -Infinity, timer: null, held: null };
+    chats.set(event.cid, chat);
+    const wait = chat.last + THROTTLE - Date.now();
+    if (wait <= 0 && !chat.timer) {
+      chat.last = Date.now();
+      return sendEvent(event);
+    }
+    chat.held = event;
+    if (chat.timer) return;
+    chat.timer = setTimeout(() => {
+      chat.timer = null;
+      chat.last = Date.now();
+      const latest = chat.held;
+      chat.held = null;
+      if (latest) sendEvent(latest);
+    }, Math.max(wait, 0));
+  } catch { /* never reaches the caller */ }
+}

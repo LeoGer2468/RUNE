@@ -23,6 +23,13 @@ const uploadsOn = () => /^https:\/\//.test(window.RUNE_CONFIG?.mediaUrl || "");
 // What changed, newest first: [id, date, title, html]. The first entry's id is
 // what the "RUNE was updated" note on Home compares against, so add new ones at the top.
 export const UPDATES = [
+  ["2026-12-20-b", "2026-12-20", "Popups and phone notifications", () => `${list(
+    "<strong>Popups.</strong> While RUNE is open, a new message, notification, message request or group invite slides in for 3 seconds. Hover over it or tab to it to keep it there. You can turn popups off in Settings.",
+    "<strong>Phone notifications.</strong> Turn them on in Settings and RUNE can reach your phone while it's closed. On an iPhone, add RUNE to your Home Screen first (Share, then Add to Home Screen), then open it from there. They work at runeonline.web.app.",
+    "<strong>Calls ring your phone.</strong> Someone calling you shows up even when RUNE is closed.",
+    "<strong>You choose what comes through</strong>: messages, replies, requests, follows and likes. Likes are off until you turn them on. You can also hide the message text.",
+    "<strong>Blocked and muted people never get through</strong>, as a popup or on your phone."
+  )}`],
   ["2026-12-20-a", "2026-12-20", "A mine of your own", () => `${list(
     "<strong>A new page, Mine.</strong> It's in the menu. Your workers dig for shards, and you can watch the count go up.",
     "<strong>Eight kinds of shard</strong>, from common to void. The rarer ones are worth more, and you sell them for coins.",
@@ -212,6 +219,7 @@ export const PAGES = {
         "posts you've saved, which only you can read;",
         "notifications, which only you can read. Naming someone or quoting them sends them one;",
         "people you've blocked or muted, which only you can read;",
+        "if you turn on phone notifications, RUNE's notification service keeps your device's push address and your notification choices, including who you've blocked or muted so they never reach you. They're removed when you turn it off, log out on that device, or delete your account. Message text travels to your phone through your browser maker's push service, encrypted;",
         "the font and text size you picked, which only you can read. It's deleted with your account;",
         "your mine in the Mine game (shards, coins, workers, gear and pets), which only you can read. It's deleted with your account;",
         "a running count of your recent posts, replies, messages, follows and reports, with a fingerprint of your last few texts. It's used to slow down spam."

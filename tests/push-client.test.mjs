@@ -1,8 +1,8 @@
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { initPush, pushState, syncQuiet, forgetDevice, forgetAccount, resyncDevice } from "../push-client.js";
+import { initPush, pushState, syncQuiet, forgetDevice, forgetAccount, resyncDevice, announce } from "../push-client.js";
 
 const SITE = "https://runeonline.web.app";
 const BASE = "https://worker.example";
@@ -237,4 +237,73 @@ test("sw opens only RUNE's own pages from a tap", async () => {
   await tap(`${SITE}/#/dms/sam`);
   await tap("https://evil.example/");
   assert.deepEqual(sw.opened, [`${SITE}/#/dms/sam`, `${SITE}/`]);
+});
+
+/* --- announce ----------------------------------------------------------- */
+
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+const pushes = () => fetches.filter((f) => f.url === `${BASE}/push`);
+
+test("a burst of messages gives one call now and one trailing", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    for (let i = 1; i <= 10; i++) {
+      announce({ kind: "message", cid: "c1", mid: `m${i}` });
+      mock.timers.tick(500);
+    }
+    await flush();
+    assert.equal(pushes().length, 1);
+    assert.deepEqual(pushes()[0].body, { kind: "message", cid: "c1", mid: "m1" });
+    assert.equal(pushes()[0].method, "POST");
+    assert.equal(pushes()[0].auth, "Bearer token-1");
+    mock.timers.tick(20000);
+    await flush();
+    assert.equal(pushes().length, 2);
+    assert.deepEqual(pushes()[1].body, { kind: "message", cid: "c1", mid: "m10" });
+    mock.timers.tick(60000);
+    await flush();
+    assert.equal(pushes().length, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("different chats aren't throttled together", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    announce({ kind: "message", cid: "d1", mid: "a" });
+    announce({ kind: "message", cid: "d2", mid: "b" });
+    await flush();
+    assert.deepEqual(pushes().map((f) => f.body.cid), ["d1", "d2"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("notices, invites and calls are never throttled", async () => {
+  announce({ kind: "notice", nid: "n1" });
+  announce({ kind: "notice", nid: "n2" });
+  announce({ kind: "notice", nid: "n3" });
+  announce({ kind: "invite", id: "c_u" });
+  announce({ kind: "call", id: "call1" });
+  await flush();
+  assert.equal(pushes().length, 5);
+  assert.deepEqual(pushes()[3].body, { kind: "invite", id: "c_u" });
+});
+
+test("announce swallows errors", async () => {
+  const unhandled = [];
+  const on = (e) => unhandled.push(e);
+  process.on("unhandledRejection", on);
+  browser({ fetchImpl: async () => { throw new Error("offline"); } });
+  assert.doesNotThrow(() => announce({ kind: "notice", nid: "n1" }));
+  initPush({ getToken: async () => { throw new Error("signed out"); }, base: BASE, vapidKey: KEY, origin: SITE });
+  assert.doesNotThrow(() => announce({ kind: "call", id: "x" }));
+  initPush({ getToken: null, base: "", vapidKey: "", origin: SITE });
+  assert.doesNotThrow(() => announce({ kind: "invite", id: "y" }));
+  assert.doesNotThrow(() => announce(null));
+  await flush();
+  await new Promise((r) => setImmediate(r));
+  process.off("unhandledRejection", on);
+  assert.deepEqual(unhandled, []);
 });

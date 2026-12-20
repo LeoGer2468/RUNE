@@ -8,6 +8,7 @@ import {
   fail, fb, go, icon, isHidden, isModerator, loadProfiles, loading, logAction, me, mediaHTML, muted, blocked, namesIn, openReport, openSheet, pageHead, pageUnsubs,
   patchList, plural, profileByUsername, profiles, reasonField, SAFE_ID, safeDocs, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
 } from "./app.js";
+import { announce } from "./push-client.js";
 
 const PAGE_SIZE = 50;     // messages shown at first, and added by "Earlier messages"
 const PEOPLE_SHOWN = 200; // members listed beside a room
@@ -599,7 +600,7 @@ async function tellRoom(body, answered, place) {
   const named = await Promise.all(namesIn(body).map((n) => profileByUsername(n).catch(() => null)));
   for (const uid of new Set([answered, ...named.map((p) => p?.id)])) {
     if (!uid || uid === me.id) continue;
-    await fb.setDoc(ref("notifications", `room_${place.messageId}_${uid}`), { type: "room", actorId: me.id, recipientId: uid, ...place, read: false, createdAt: fb.serverTimestamp() }).catch(() => {});
+    await fb.setDoc(ref("notifications", `room_${place.messageId}_${uid}`), { type: "room", actorId: me.id, recipientId: uid, ...place, read: false, createdAt: fb.serverTimestamp() }).then(() => announce({ kind: "notice", nid: `room_${place.messageId}_${uid}` })).catch(() => {});
   }
 }
 function answer(m) {
