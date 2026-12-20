@@ -69,7 +69,7 @@
 - [ ] **Step 1: Write the failing tests** in `tests/mine-math.test.mjs` (`node:test` + `node:assert/strict`), importing `../mine-math.js`:
   - `oddsFor(0)` equals the base odds / 100, sums to 1 (±1e-9).
   - `oddsFor(0.5)`: void > 0.0001, common < 0.70, sum 1.
-  - `luckOf` of a mine with lamp 2 and pets `{bat: …}` → for `{lamp: 2}`, `pets.rare = 3`: `0.1 + 0.12 = 0.22` (±1e-9).
+  - `luckOf` of a mine with `gear.lamp = 2` and `pets.rare = 3` → `0.1 + 0.12 = 0.22` (±1e-9).
   - `mineFor(newMine(), 30 * 3600, () => 0.99)` returns `seconds === 28800`. The total found is between 2872 and 2880 (2880 digs, floors only).
   - The same with `() => 0` gives a total between 2880 and 2888.
   - `mineFor(newMine(), -5)` → `seconds === 0` and nothing found.
@@ -139,7 +139,7 @@
   - route `mine`: `let mineGame = null;` and `mine: async () => (mineGame ||= await import("./mine.js")).renderMine()`;
   - add `confirmed` to the export list.
 - Modify: `index.html` (sidebar item after Saved: `<button class="nav-item" title="Mine" data-page="mine" data-icon="pick"><span class="nav-text">Mine</span></button>`. Phones get it through the menu drawer.)
-- Modify: `styles.css` (`.mine-*` styles and 8 rarity colours, as custom properties for the light and dark themes)
+- Modify: `styles.css` (`.mine-*` styles and 8 rarity colours, as custom properties for the light and dark themes. Any text drawn in a rarity colour keeps contrast ≥ 4.5:1 on its background in both themes, and the rarity is always written as a word too)
 
 **Interfaces:**
 - Consumes: everything in Task 1. From app.js: `fb`, `me`, `pageHead`, `empty`, `icon`, `toast`, `confirmed`, `isNetworkError`, `pageUnsubs`, `escapeHTML`. (Add `isNetworkError` to the export list if it's missing.)
@@ -175,7 +175,7 @@
 - **Announcements:** one visually hidden `aria-live="polite"` element. It gets the card, sale, hire, upgrade and hatch results, and never the live counts.
 - **Page layout:**
   - Head: `pageHead("Mine", "Dig for shards. Your mine keeps going while you're away.")`.
-  - Then: shards per hour (`formatNumber(digsPerHour × …)`), the card, then the Shards, Workers, Gear, Pets and Shop sections, and Coins.
+  - Then: shards per hour (`formatNumber(digsPerHour(state))`, since each dig is one shard), the card, then the Shards, Workers, Gear, Pets and Shop sections, and Coins.
   - Pets are drawn as straight-stroke SVGs in their rarity's colour. Unowned pets are an outline with the pet's name and rarity.
   - Shop: each egg shows its odds as a small table.
 
@@ -184,17 +184,17 @@
 - [ ] **Step 3: Implement** `mine.js`, the app.js route, icon and export, the index.html item and the styles, to the behaviour above.
 - [ ] **Step 4: Run step 1 again.** Expected: matches. Check the console for errors. Expected: only the known live-worker CORS lines.
 - [ ] **Step 5: Behaviour checks** (each RED is "not built yet"):
-  - **Time away:** seed ada's mine with `workers: 10` and `at` 2 h ago. Open `#/mine`. Expected: the card says "2 h 0 m" (±1 m), and the total found is 7200 ±8 (10 × 720 digs). The emulator's `at` is within 5 s of now.
+  - **Time away:** seed ada's mine with `workers: 10` and `at` 2 h ago. Open `#/mine`. Expected: the card says "2 h 0 m" (±1 m), and the total found is 7200 to 7260 (10 × 720 digs, plus the seconds between seeding and opening). The emulator's `at` is within 5 s of now.
   - **Cart limit:** seed `at` 30 h ago with cart 0. Expected: the card says "8 h 0 m".
-  - **Device clock ahead (Review Focus 3):** seed `at` 30 s ago and set `Date.now = () => realNow() + 10 * 3600e3` before opening. Expected: no card, and at most 4 shards found.
+  - **Device clock ahead (Review Focus 3):** seed `at` 30 s ago and set `Date.now = () => realNow() + 10 * 3600e3` before opening. Expected: no card, and fewer than 20 shards found (an hour of the device's clock would be 3,600).
   - **Actions:** seed coins 2000. Hire, then upgrade the pickaxe, then buy a Plain egg. After 1 s, the emulator document shows `workers 2`, `gear.pick 1`, one pet level 1, and coins `2000 − 50 − 100 − 500 = 1350`.
   - **Quick presses (Review Focus 2):** seed coins 110 and click Hire 5 times within 200 ms. Expected: workers 3 (costs 50 + 58), coins 2, and the button is disabled.
   - **Two-step sell:** seed 1 void. One press → the button reads "Sell all?" and the void is still there. A second press → coins +12000.
   - **Focus (Review Focus 1):** focus the Hire button and wait 3 s. Expected: `document.activeElement` is the same button, and the live region's text didn't change.
   - **Offline line:** run `fb.disableNetwork(fb.db)`, then Hire. Expected within 5 s: both offline lines show. Then `fb.enableNetwork(fb.db)`. Expected within 5 s: the lines are gone, and the emulator has the hire.
   - **Open offline:** run `fb.disableNetwork(fb.db)`, leave the page and come back to `#/mine`. Expected: "The mine needs a connection to open."
-  - **Hidden and offline (Review Focus 5):** disable the network, then fake hiding the tab (`Object.defineProperty(document, "visibilityState", {value: "hidden", configurable: true})` plus a `visibilitychange` event). Wait 5 s, fake showing it again. Expected within 10 s: mining resumes, about 5 s of digs are added, and nothing throws.
-  - **Phone and themes:** at 375px, Largest text, light and dark, nothing scrolls sideways (`document.documentElement.scrollWidth <= innerWidth`). Take a screenshot of each.
+  - **Hidden and offline (Review Focus 5):** seed `workers: 100`, open the page, disable the network, then fake hiding the tab (`Object.defineProperty(document, "visibilityState", {value: "hidden", configurable: true})` plus a `visibilitychange` event). Wait 5 s, fake showing it again. Expected within 10 s: mining resumes, 40 to 70 shards are added for the 5 s, and nothing throws.
+  - **Phone and themes:** at 375px, Largest text, light and dark, nothing scrolls sideways (`document.documentElement.scrollWidth <= innerWidth`). Compute the contrast of each rarity-coloured text against its background in both themes. Expected: every one ≥ 4.5. Take a screenshot of each.
 - [ ] **Step 6: Run** `npm test` and `test5.mjs` `mines()`. Expected: still all pass.
 - [ ] **Step 7: Commit**: `git add mine.js app.js index.html styles.css && git commit -m "Idle miner: the Mine page"`
 
