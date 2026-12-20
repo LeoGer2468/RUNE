@@ -23,5 +23,11 @@ window.RUNE_CONFIG = {
   contactEmail: "",
   // App Check: a reCAPTCHA v3 site key (it's public). Firebase console ->
   // App Check -> Apps -> register with reCAPTCHA v3. Leave "" to skip it. See README.
-  appCheckKey: ""
+  appCheckKey: "",
+  // Phone notifications (Web Push): the worker's public VAPID key (it's public;
+  // the private half lives only in the worker's secrets). Leave "" to keep them
+  // off. See README.
+  vapidPublicKey: "",
+  // The one address phone notifications work at. Other addresses say so instead.
+  pushOrigin: "https://runeonline.web.app"
 };

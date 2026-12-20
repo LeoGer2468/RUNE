@@ -3,6 +3,7 @@
 
 import { GAME_ICONS } from "./game-icons.js";
 import { popupsOn, setPopupsOn, showPopup, clearPopups } from "./popups.js";
+import { initPush, pushState, turnOnPush, turnOffPush, loadPushSettings, savePushSettings, syncQuiet, resyncDevice, forgetDevice, forgetAccount } from "./push-client.js";
 
 const SDK = "https://www.gstatic.com/firebasejs/13.4.0";
 
@@ -483,6 +484,13 @@ async function boot() {
       import(`${SDK}/firebase-firestore.js`)
     ]);
     if (typeof cfg.mediaUrl === "string" && /^https?:\/\/[^\s"'<>]+$/.test(cfg.mediaUrl)) mediaBase = cfg.mediaUrl.replace(/\/+$/, "");
+    // Phone notifications go through the media Worker, so they need it and a key.
+    initPush({
+      getToken: () => fb.auth.currentUser.getIdToken(),
+      base: mediaBase,
+      vapidKey: mediaBase && typeof cfg.vapidPublicKey === "string" ? cfg.vapidPublicKey : "",
+      origin: typeof cfg.pushOrigin === "string" ? cfg.pushOrigin : ""
+    });
     const instance = app.initializeApp(fbConfig);
     // App Check proves requests come from RUNE itself, not a script. It needs a
     // reCAPTCHA v3 site key in config.js (see README), and is skipped without one.
@@ -510,6 +518,9 @@ async function boot() {
       // signed-out visitor keeps their link, e.g. #/u/alice, for after login.)
       if (me) forgetDraft();
       if (me) history.replaceState(null, "", location.pathname + location.search);
+      // Already done by logOut(); this covers a session that ended some other way
+      // (expired, revoked), so the next person here doesn't get this account's pushes.
+      forgetDevice();
       stopListeners(true);
       conversations = [];
       blocked = new Set();
@@ -572,10 +583,19 @@ async function enterApp(user) {
     upkeepMine();
     showApp();
     startMedia();
+    resyncDevice().then(() => syncQuiet([...blocked, ...muted]));
   } catch (e) {
     fail(e, "Your profile didn't load, so you've been logged out. Try again.");
+    forgetDevice(); // not waited on: the sign-out shouldn't wait for the worker
     await fb.signOut(fb.auth);
   }
+}
+
+// Every sign-out a person asks for. This device stops getting the account's
+// pushes first, even if the worker can't be reached (forgetDevice never throws).
+async function logOut() {
+  await forgetDevice();
+  await fb.signOut(fb.auth);
 }
 
 // The starting channels, plus any the admins have made (channels/<id>).
@@ -2918,13 +2938,87 @@ function addGame(form) {
 /* ─── Settings ────────────────────────────────────────────────────────── */
 let pendingAvatar = null; // undefined = unchanged, "" = removed, data URL = new picture
 
+/* ─── Phone notifications (Settings) ──────────────────────────────────── */
+const PUSH_TYPES = [
+  ["messages", "Messages and calls", "Direct and group messages, group invites and incoming calls."],
+  ["replies", "Replies and mentions", "Replies to you, mentions, quotes and mentions in communities."],
+  ["requests", "Requests", "Friend, follow and message requests."],
+  ["follows", "Follows", "New followers, accepted follow requests and new friends."],
+  ["likes", "Likes", "Likes on your posts."]
+];
+// What shows in place of the switch when this browser or address can't have it.
+const PUSH_SAYS = {
+  "ios-install": "On iPhone and iPad, phone notifications work once RUNE is on your Home Screen: tap Share, then Add to Home Screen, open RUNE from there, and turn this on.",
+  blocked: "Notifications are blocked for RUNE in this browser. Allow them in the browser's site settings, then come back.",
+  unsupported: "This browser can't show phone notifications.",
+  "other-host": `Phone notifications work at <a href="https://runeonline.web.app/#/settings">runeonline.web.app</a>.`
+};
+const pushCheck = (id, attrs, checked, title, hint) =>
+  `<label class="check-row"><input type="checkbox" ${id ? `id="${id}"` : ""} ${attrs} ${checked ? "checked" : ""}><span><strong>${title}</strong><small>${hint}</small></span></label>`;
+
+async function pushSettingsHTML() {
+  const state = await pushState().catch(() => "unsupported");
+  if (Object.hasOwn(PUSH_SAYS, state)) return `<h3>Phone notifications</h3><p class="field-hint push-note">${PUSH_SAYS[state]}</p>`;
+  const on = state === "on";
+  const toggle = pushCheck("push-toggle", "", on, "Phone notifications", "New messages, calls and replies show on this device while RUNE is closed.");
+  if (!on) return toggle;
+  let choices;
+  try {
+    choices = await loadPushSettings();
+  } catch (e) {
+    console.error(e);
+    return `${toggle}<p class="field-hint push-note">Your choices for phone notifications didn't load. Reload the page to change them.</p>`;
+  }
+  return `${toggle}
+    <div class="push-choices">
+      <fieldset><legend>Send me</legend>
+        ${PUSH_TYPES.map(([k, title, hint]) => pushCheck("", `data-push-type="${k}"`, choices.types?.[k] === true, title, hint)).join("")}
+      </fieldset>
+      ${pushCheck("push-text", "", choices.showText !== false, "Show message text", "When it's off, a message only says who it's from.")}
+    </div>`;
+}
+
+async function setPush(box) {
+  const on = box.checked;
+  box.disabled = true;
+  // turnOnPush asks for permission before anything else, while the tap still counts.
+  try {
+    if (on) {
+      await turnOnPush();
+      syncQuiet([...blocked, ...muted], true);
+      toast("Phone notifications are on for this device");
+    } else {
+      await turnOffPush();
+      toast("Phone notifications are off for this device");
+    }
+  } catch (e) {
+    console.error(e);
+    toast(e?.message || "That didn't go through. Try again.");
+  }
+  if (currentRoute().section !== "settings") return;
+  await renderPage(window.scrollY); // shows what's true now, whichever way it went
+  $("#push-toggle")?.focus();
+}
+
+// Saved one after another, so quick changes arrive in order.
+let pushSaving = Promise.resolve();
+function savePushChoice(box, partial) {
+  const value = box.checked;
+  pushSaving = pushSaving.then(() => savePushSettings(partial)).catch((e) => {
+    if (box.checked === value) box.checked = !value;
+    toast(e?.message || "That didn't save. Try again.");
+  });
+  return pushSaving;
+}
+
 async function renderSettings() {
   pendingAvatar = undefined;
   const theme = themePref();
-  const [reports, appeal] = await Promise.all([
+  const [reports, appeal, , push] = await Promise.all([
     myReports().catch((e) => { console.error(e); return null; }),
     suspension ? fb.getDoc(fb.doc(fb.db, "appeals", me.id)).then((d) => d.data(), () => null) : null,
-    loadProfiles([...blocked, ...muted, ...restricted, ...followAsks])
+    loadProfiles([...blocked, ...muted, ...restricted, ...followAsks]),
+    pushSettingsHTML()
   ]);
   const dms = Object.hasOwn(DM_SETTINGS, me.dms) ? me.dms : "following";
   return `${pageHead("Settings", "")}
@@ -2940,6 +3034,7 @@ async function renderSettings() {
   <section class="settings-section">
     <h2>Notifications</h2>
     <label class="check-row"><input type="checkbox" id="popups-toggle" ${popupsOn() ? "checked" : ""}><span><strong>Popups</strong><small>New messages and notifications show for a few seconds while RUNE is open. On this device only.</small></span></label>
+    ${push}
   </section>
   <section class="settings-section">
     <h2>Privacy</h2>
@@ -3261,6 +3356,7 @@ async function deleteAccount(password, say) {
     last.delete(doc(db, "mines", uid));
     Object.keys(LIMITS).forEach((kind) => last.delete(doc(db, "limits", uid, "turns", kind)));
     await last.commit();
+    await forgetAccount(); // every device and choice kept for phone notifications; never throws
     await user.delete();
   } catch (e) {
     console.error(e);
@@ -4059,7 +4155,8 @@ page.addEventListener("click", (e) => {
   } else if (t.id === "settings-delete") {
     openDeleteAccount();
   } else if (t.id === "settings-logout") {
-    fb.signOut(fb.auth).catch((err) => fail(err, "You're still logged in. Try again."));
+    t.disabled = true;
+    logOut().catch((err) => { t.disabled = false; fail(err, "You're still logged in. Try again."); });
   }
 });
 
@@ -4085,6 +4182,9 @@ page.addEventListener("change", async (e) => {
     return;
   }
   if (e.target.id === "popups-toggle") return setPopupsOn(e.target.checked);
+  if (e.target.id === "push-toggle") return setPush(e.target);
+  if (e.target.dataset.pushType) return savePushChoice(e.target, { types: { [e.target.dataset.pushType]: e.target.checked } });
+  if (e.target.id === "push-text") return savePushChoice(e.target, { showText: e.target.checked });
   if (e.target.id === "private-toggle") return setPrivate(e.target);
   if (e.target.id === "game-pick") {
     const other = e.target.value === "other";
@@ -5103,6 +5203,7 @@ async function setSafety(what, uid, btn) {
     }
     await batch.commit();
     on ? spec.set().add(uid) : spec.set().delete(uid);
+    if (kind !== "restrict") syncQuiet([...blocked, ...muted], true); // so they never push this person
     if (on && kind === "block") [following, friends, friendsOut, friendsIn].forEach((set) => set.delete(uid));
     setBadge("friends", friendsIn.size);
     exploreCache = null;
