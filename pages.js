@@ -219,11 +219,10 @@ export const PAGES = {
         "posts you've saved, which only you can read;",
         "notifications, which only you can read. Naming someone or quoting them sends them one;",
         "people you've blocked or muted, which only you can read;",
-        "if you turn on phone notifications, RUNE's notification service keeps your device's push address and your notification choices, including who you've blocked or muted so they never reach you. They're removed when you turn it off, log out on that device, or delete your account. Message text travels to your phone through your browser maker's push service, encrypted;",
         "the font and text size you picked, which only you can read. It's deleted with your account;",
         "your mine in the Mine game (shards, coins, workers, gear and pets), which only you can read. It's deleted with your account;",
         "a running count of your recent posts, replies, messages, follows and reports, with a fingerprint of your last few texts. It's used to slow down spam."
-      )}`],
+      )}<p>If you turn on phone notifications, RUNE's notification service keeps your device's push address and your notification choices, including who you've blocked or muted so they never reach you. They're removed when you turn it off, log out on that device, or delete your account. Message text travels to your phone through your browser maker's push service, encrypted.</p>`],
       ["messages", "Messages", () => `<p>What you write in a community is stored in Cloud Firestore with your reactions and the time of any edit. In an open community every signed-in member can read it, joined or not. In a private one only its members can, including anyone who joins later. RUNE's moderators can't look inside a private community, but if someone reports a message from it, the report holds its words.</p><p>Direct messages are stored in Cloud Firestore. The security rules let only the two people in a conversation read it; moderators can't. The people who administer RUNE's database can technically reach everything stored in it, messages included. You can't delete a sent message yet.</p>`],
       ["media", "Photos, clips and files", () => `<p>Files go through our upload service, which runs on Cloudflare Workers. It checks that you're signed in and that the file is allowed, then passes it to Cloudinary, which stores it, makes smaller or converted versions, and delivers it.</p>${list(
         "<strong>Photos</strong> are redrawn on your device before they're sent, which removes hidden details such as location.",

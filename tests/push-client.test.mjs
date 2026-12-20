@@ -307,3 +307,19 @@ test("announce swallows errors", async () => {
   process.off("unhandledRejection", on);
   assert.deepEqual(unhandled, []);
 });
+
+test("signing out drops a held trailing message", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    announce({ kind: "message", cid: "s1", mid: "a" });
+    announce({ kind: "message", cid: "s1", mid: "b" });
+    await flush();
+    assert.equal(pushes().length, 1);
+    await forgetDevice();
+    mock.timers.tick(30000);
+    await flush();
+    assert.equal(pushes().filter((f) => f.body.cid === "s1").length, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});

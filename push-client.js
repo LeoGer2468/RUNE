@@ -192,6 +192,7 @@ async function forgetHere(remote) {
 
 // On sign-out. Never throws.
 export function forgetDevice() {
+  resetAnnounce();
   return forgetHere((sub) => (sub ? call("DELETE", "/push/devices", { endpoint: sub.endpoint }) : null));
 }
 
@@ -236,4 +237,10 @@ export function announce(event) {
       if (latest) sendEvent(latest);
     }, Math.max(wait, 0));
   } catch { /* never reaches the caller */ }
+}
+
+// Drops held trailing messages, so none goes out once someone has signed out.
+function resetAnnounce() {
+  for (const chat of chats.values()) clearTimeout(chat.timer);
+  chats.clear();
 }
