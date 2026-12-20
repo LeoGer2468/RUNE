@@ -110,7 +110,7 @@ test("sends a message to the other member", async () => {
   const w = world({ docs: chat(), records: { bo: rec([device("bo1")]) } });
   assert.deepEqual(await deliver(MSG, w.env, SAM, w.deps), { sent: 1, skipped: 0, removed: 0 });
   assert.equal(w.calls.length, 1);
-  assert.deepEqual(w.payload(), { title: "Sam", body: "are you on tonight?", url: `${SITE}/#/dms/sam`, tag: "chat:c1" });
+  assert.deepEqual(w.payload(), { title: "Sam", body: "are you on tonight?", url: `${SITE}/#/dms/sam`, tag: "chat:c1", id: "message:m1" });
   assert.equal(w.calls[0].headers.get("ttl"), "86400");
   assert.equal(w.calls[0].headers.get("urgency"), "high");
 });
@@ -182,7 +182,7 @@ test("skips a quiet sender in a group", async () => {
   assert.deepEqual(await deliver(MSG, w.env, SAM, w.deps), { sent: 1, skipped: 1, removed: 0 });
   assert.equal(w.calls.length, 1);
   assert.equal(w.calls[0].url, "https://fcm.googleapis.com/fcm/send/cy1");
-  assert.deepEqual(w.payload(), { title: "Sam in Weekend plans", body: "are you on tonight?", url: `${SITE}/#/dms/+c1`, tag: "chat:c1" });
+  assert.deepEqual(w.payload(), { title: "Sam in Weekend plans", body: "are you on tonight?", url: `${SITE}/#/dms/+c1`, tag: "chat:c1", id: "message:m1" });
 });
 
 test("a device that can't be encrypted for doesn't stop the others", async () => {
@@ -207,7 +207,7 @@ test("notice url and text", async () => {
   const docs = { ...USERS, "notifications/n1": { type: "comment", actorId: "sam", recipientId: "bo", postId: "p1", createdAt: NOW - 1000 } };
   const w = world({ docs, records: { bo: rec([device("bo1")]) } });
   assert.equal((await deliver({ kind: "notice", nid: "n1" }, w.env, SAM, w.deps)).sent, 1);
-  assert.deepEqual(w.payload(), { title: "Sam", body: "Sam wrote back", url: `${SITE}/#/p/p1`, tag: "notice:comment" });
+  assert.deepEqual(w.payload(), { title: "Sam", body: "Sam wrote back", url: `${SITE}/#/p/p1`, tag: "notice:comment", id: "notice:n1" });
   assert.equal(w.calls[0].headers.get("urgency"), "normal");
   assert.equal(w.calls[0].headers.get("ttl"), "86400");
 });
@@ -237,7 +237,7 @@ test("group invite pushes under Messages", async () => {
   const docs = { ...USERS, "groupInvites/c1_bo": { cid: "c1", from: "sam", to: "bo", name: "G", createdAt: NOW - 1000 } };
   const w = world({ docs, records: { bo: rec([device("bo1")]) } });
   assert.equal((await deliver({ kind: "invite", id: "c1_bo" }, w.env, SAM, w.deps)).sent, 1);
-  assert.deepEqual(w.payload(), { title: "Sam", body: "Sam invited you to a group", url: `${SITE}/#/dms`, tag: "invite:c1_bo" });
+  assert.deepEqual(w.payload(), { title: "Sam", body: "Sam invited you to a group", url: `${SITE}/#/dms`, tag: "invite:c1_bo", id: "invite:c1_bo" });
 
   const off = world({ docs, records: { bo: rec([device("bo1")], { types: { messages: false } }) } });
   await deliver({ kind: "invite", id: "c1_bo" }, off.env, SAM, off.deps);
@@ -250,7 +250,7 @@ test("call pushes with ttl 45 and only while ringing", async () => {
   assert.equal((await deliver({ kind: "call", id: "k1" }, w.env, SAM, w.deps)).sent, 1);
   assert.equal(w.calls[0].headers.get("ttl"), "45");
   assert.equal(w.calls[0].headers.get("urgency"), "high");
-  assert.deepEqual(w.payload(), { title: "Sam is calling you", body: "", url: `${SITE}/#/dms/sam`, tag: "call:k1" });
+  assert.deepEqual(w.payload(), { title: "Sam is calling you", body: "", url: `${SITE}/#/dms/sam`, tag: "call:k1", id: "call:k1" });
 
   const video = world({ docs: call({ video: true }), records: { bo: rec([device("bo1")]) } });
   await deliver({ kind: "call", id: "k1" }, video.env, SAM, video.deps);
@@ -279,7 +279,7 @@ test("a normal send writes nothing to KV", async () => {
   assert.equal(w.kv.writes, 0);
 });
 
-test("caps a big group at 45 sends", async () => {
+test("caps a big group at 42 sends", async () => {
   const members = ["sam", ...Array.from({ length: 20 }, (_, i) => `m${i}`)];
   const records = {};
   const newest = [];
@@ -290,8 +290,8 @@ test("caps a big group at 45 sends", async () => {
   }
   const w = world({ docs: chat({}, { group: true, name: "Big", members }), records });
   const result = await deliver(MSG, w.env, SAM, w.deps);
-  assert.equal(w.calls.length, 45);
-  assert.equal(result.sent, 45);
+  assert.equal(w.calls.length, 42);
+  assert.equal(result.sent, 42);
   const sentTo = new Set(w.calls.map((c) => c.url));
   for (const e of newest) assert.ok(sentTo.has(e), e);
 });

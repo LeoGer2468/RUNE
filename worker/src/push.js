@@ -19,7 +19,10 @@ export const DEFAULT_TYPES = { messages: true, replies: true, requests: true, fo
 const SITE = "https://runeonline.web.app"; // push works on this address only
 const MAX_AGE = 120000;  // an event older than 2 minutes isn't sent
 const CALL_AGE = 45000;  // a call rings for 45 seconds
-const MAX_SENDS = 45;    // the free plan allows 50 outside requests per call; the rest go to Firestore
+// The free plan allows 50 outside requests per Worker call. At worst one call
+// spends 1 (Google's signing keys, in requireUser) + 3 (Firestore reads)
+// + 2 (Cache API check and mark) + 42 pushes + 1 spare = 49.
+const MAX_SENDS = 42;
 const MAX_DEVICES = 5;
 const MAX_QUIET = 2000;
 const SEEN_SECONDS = 600;
@@ -284,6 +287,9 @@ async function check(event, env, user, d) {
 
 const eventKey = (e) => `${e.kind}:${e.kind === "message" ? `${e.cid}/${e.mid}` : e.nid || e.id}`;
 
+// The id the service worker uses to never show one event twice.
+const payloadId = (e) => (e.kind === "message" ? `message:${e.mid}` : eventKey(e));
+
 // Checks one event and sends it. Returns counts: pushes accepted by a push
 // service, recipients skipped, and dead devices removed.
 export async function deliver(event, env, user, deps = {}) {
@@ -312,7 +318,7 @@ export async function deliver(event, env, user, deps = {}) {
     }
     plans.push({
       uid: r.uid,
-      payload: r.payload(sender, rec.showText !== false),
+      payload: { ...r.payload(sender, rec.showText !== false), id: payloadId(event) },
       devices: [...devices].sort((a, b) => (b.added || 0) - (a.added || 0)) // newest first
     });
   });
