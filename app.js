@@ -2,6 +2,7 @@
    Access rules are enforced on the server by firestore.rules, not here. */
 
 import { GAME_ICONS } from "./game-icons.js";
+import { popupsOn, setPopupsOn, showPopup } from "./popups.js";
 
 const SDK = "https://www.gstatic.com/firebasejs/13.4.0";
 
@@ -719,10 +720,10 @@ function stopRinging() {
   clearInterval(ringTimer);
   ringTimer = null;
 }
-// Something new arrived: a sound the first time each thing is seen, never for
-// what was already there when the page loaded.
+// Something new arrived: the ids seen for the first time, for a sound and a popup.
+// Never what was already there when the page loaded.
 function newArrivals(seen, ids) {
-  const fresh = seen.primed && ids.some((id) => !seen.ids.has(id));
+  const fresh = seen.primed ? ids.filter((id) => !seen.ids.has(id)) : [];
   seen.ids = new Set(ids);
   seen.primed = true;
   return fresh;
@@ -768,6 +769,29 @@ const updateMessageBadge = () => setBadge("dms",
 // The conversation on screen, if the window has focus: no sound for what you're already reading.
 const watching = (cid) => document.hasFocus() && openThread?.cid === cid && !!$("#dm-messages");
 
+// A popup about something someone did, once their profile is in. href and label
+// can depend on the profile (a link to their conversation needs their username).
+// Profiles load side by side, but the popups show in the order things arrived.
+let popChain = Promise.resolve();
+function popFrom(id, key, text, href, label) {
+  if (!popupsOn()) return;
+  const loaded = loadProfiles([id]).catch(console.error);
+  popChain = popChain.then(() => loaded).then(() => {
+    const p = profiles.get(id) || GONE;
+    const of = (x) => (typeof x === "function" ? x(p) : x);
+    showPopup({ key, face: avatar(p), name: p.displayName, text, href: of(href), label: label ? of(label) : `${p.displayName} ${text}` });
+  }).catch(console.error);
+}
+// A popup for a conversation's newest message.
+function chatPopup(c) {
+  const last = c.lastMessage, group = isGroupChat(c), asking = isRequest(c);
+  const body = last.body || wordless(last);
+  const said = body.length > 80 ? body.slice(0, 80).trimEnd() + "…" : body;
+  popFrom(last.senderId, `chat:${c.id}`, asking ? "wants to message you" : group ? `in ${c.name}: ${said}` : said,
+    (p) => (group ? `#/dms/+${encodeURIComponent(c.id)}` : p.username ? `#/dms/${encodeURIComponent(p.username)}` : "#/dms"),
+    (p) => (asking ? `${p.displayName} wants to message you` : `New message from ${p.displayName}${group ? ` in ${c.name}` : ""}: ${said}`));
+}
+
 function startGlobalListeners() {
   stopListeners(true);
   const { collection, query, where, orderBy, limit, onSnapshot, db } = fb;
@@ -780,7 +804,15 @@ function startGlobalListeners() {
     (snap) => {
       const shown = snap.docs.filter((d) => !isHidden(d.data().actorId));
       setBadge("notifications", shown.length);
-      if (newArrivals(heard.notes, shown.map((d) => d.id))) chime("notice");
+      const fresh = newArrivals(heard.notes, shown.map((d) => d.id));
+      if (!fresh.length) return;
+      chime("notice");
+      // The Notifications page shows them already.
+      if (currentRoute().section === "notifications") return;
+      shown.filter((d) => fresh.includes(d.id)).forEach((d) => {
+        const n = d.data();
+        popFrom(n.actorId, `notice:${d.id}`, SAID[n.type] || "", (p) => noticeHref(n, p), (p) => noticeLine(n, p));
+      });
     },
     (e) => console.error(e)
   ));
@@ -790,13 +822,16 @@ function startGlobalListeners() {
     async (snap) => {
       conversations = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
       updateMessageBadge();
-      // A sound for a new message from someone else, unless it's muted or already on screen.
+      // A sound and a popup for a new message from someone else, unless it's muted or already on screen.
       let ring = "";
       conversations.forEach((c) => {
         const last = c.lastMessage;
         const at = last ? toDate(last.at).getTime() : 0;
         if (convosPrimed && last && last.senderId !== me.id && at > (lastSaid.get(c.id) || 0)
-          && !isHidden(last.senderId) && !watching(c.id)) ring = isRequest(c) ? ring || "notice" : "message";
+          && !isHidden(last.senderId) && !watching(c.id)) {
+          ring = isRequest(c) ? ring || "notice" : "message";
+          chatPopup(c);
+        }
         lastSaid.set(c.id, Math.max(at, lastSaid.get(c.id) || 0));
       });
       convosPrimed = true;
@@ -813,7 +848,9 @@ function startGlobalListeners() {
     async (snap) => {
       groupInvites = safeDocs(snap).map((d) => ({ id: d.id, ...d.data() })).filter((i) => SAFE_ID.test(i.cid));
       updateMessageBadge();
-      if (newArrivals(heard.invites, groupInvites.filter((i) => !blocked.has(i.from)).map((i) => i.id))) chime("notice");
+      const fresh = newArrivals(heard.invites, groupInvites.filter((i) => !blocked.has(i.from)).map((i) => i.id));
+      if (fresh.length) chime("notice");
+      groupInvites.filter((i) => fresh.includes(i.id)).forEach((i) => popFrom(i.from, `invite:${i.id}`, "invited you to a group", "#/dms"));
       await loadProfiles(groupInvites.map((i) => i.from)).catch(console.error);
       const list = $("#dm-list");
       if (list) list.innerHTML = conversationListHTML();
@@ -825,7 +862,9 @@ function startGlobalListeners() {
     query(collection(db, "followRequests"), where("to", "==", me.id), limit(200)),
     (snap) => {
       followAsks = new Set(snap.docs.map((d) => d.data().from).filter((id) => !blocked.has(id)));
-      if (newArrivals(heard.follows, [...followAsks])) chime("notice");
+      const fresh = newArrivals(heard.follows, [...followAsks]);
+      if (fresh.length) chime("notice");
+      fresh.forEach((id) => popFrom(id, `follow-ask:${id}`, "asked to follow you", "#/notifications"));
       if (currentRoute().section === "notifications" && !$("dialog[open]")) renderPage(window.scrollY);
     },
     (e) => console.error(e)
@@ -842,7 +881,9 @@ function startGlobalListeners() {
     (snap) => {
       friendsIn = new Set(snap.docs.map((d) => d.data().from).filter((id) => !blocked.has(id)));
       setBadge("friends", friendsIn.size);
-      if (newArrivals(heard.asks, [...friendsIn])) chime("notice");
+      const fresh = newArrivals(heard.asks, [...friendsIn]);
+      if (fresh.length) chime("notice");
+      fresh.forEach((id) => popFrom(id, `friend-ask:${id}`, "asked to be your friend", "#/friends"));
       if (currentRoute().section === "friends" && !$("dialog[open]")) renderPage(window.scrollY);
     },
     (e) => console.error(e)
@@ -2888,6 +2929,10 @@ async function renderSettings() {
     <label class="check-row"><input type="checkbox" id="sounds-toggle" ${soundsOn() ? "checked" : ""}><span><strong>Sounds</strong><small>A short chime for new messages, notifications and requests, and a ring for calls. On this device only.</small></span></label>
   </section>
   <section class="settings-section">
+    <h2>Notifications</h2>
+    <label class="check-row"><input type="checkbox" id="popups-toggle" ${popupsOn() ? "checked" : ""}><span><strong>Popups</strong><small>New messages and notifications show for a few seconds while RUNE is open. On this device only.</small></span></label>
+  </section>
+  <section class="settings-section">
     <h2>Privacy</h2>
     <label class="check-row"><input type="checkbox" id="private-toggle" ${me.private ? "checked" : ""}><span><strong>Private account</strong><small>Only your followers see your posts and replies, and you approve each new follower. People who follow you now stay.</small></span></label>
     <p class="field-hint">Posts keep the privacy they were written with. To change ones you've already written:</p>
@@ -3355,6 +3400,13 @@ async function renderPost(postId) {
 }
 
 /* ─── Notifications ───────────────────────────────────────────────────── */
+// What each notification says after the person's name, and where it leads.
+// The Notifications page, popups and phone notifications all use these.
+const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post", room: "wrote to you", friend_request: "asked to be your friend", friend: "accepted your friend request", follow_request: "asked to follow you", follow_ok: "approved your follow request" };
+const PERSONAL = ["follow", "friend_request", "friend", "follow_request", "follow_ok"];
+const noticeHref = (n, actor) => (n.type === "friend_request" ? "#/friends" : PERSONAL.includes(n.type) ? `#/u/${encodeURIComponent(actor.username)}` : n.type === "room" ? `#/communities/${encodeURIComponent(n.communityId)}/${encodeURIComponent(n.roomId)}` : `#/p/${encodeURIComponent(n.postId)}`);
+const noticeLine = (n, actor) => `${actor.displayName} ${SAID[n.type] || ""}`.trim();
+
 async function renderNotifications() {
   const { collection, query, where, orderBy, limit, getDocs, getDoc, doc, documentId, writeBatch, db } = fb;
   const snap = await getDocs(query(collection(db, "notifications"), where("recipientId", "==", me.id), orderBy("createdAt", "desc"), limit(50)));
@@ -3388,15 +3440,13 @@ async function renderNotifications() {
   });
 
   const snippet = (text) => escapeHTML(text.length > 120 ? text.slice(0, 120) + "…" : text);
-  const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post", room: "wrote to you", friend_request: "asked to be your friend", friend: "accepted your friend request", follow_request: "asked to follow you", follow_ok: "approved your follow request" };
-  const PERSONAL = ["follow", "friend_request", "friend", "follow_request", "follow_ok"];
   const items = rows.map((n) => {
     const actors = n.actors.map((id) => profiles.get(id) || GONE);
     const [actor] = actors;
     const strong = (p) => `<strong>${escapeHTML(p.displayName)}</strong>`;
     const who = actors.length === 1 ? strong(actor) : actors.length === 2 ? `${strong(actor)} and ${strong(actors[1])}` : `${strong(actor)} and ${actors.length - 1} others`;
     const post = posts.get(n.postId);
-    const link = n.type === "friend_request" ? "#/friends" : PERSONAL.includes(n.type) ? `#/u/${encodeURIComponent(actor.username)}` : n.type === "room" ? `#/communities/${encodeURIComponent(n.communityId)}/${encodeURIComponent(n.roomId)}` : `#/p/${encodeURIComponent(n.postId)}`;
+    const link = noticeHref(n, actor);
     let detail = "";
     if (n.type === "room") {
       const place = hall.nameOf(n.communityId);
@@ -4024,6 +4074,7 @@ page.addEventListener("change", async (e) => {
     if (e.target.checked) chime("message", true);
     return;
   }
+  if (e.target.id === "popups-toggle") return setPopupsOn(e.target.checked);
   if (e.target.id === "private-toggle") return setPrivate(e.target);
   if (e.target.id === "game-pick") {
     const other = e.target.value === "other";

@@ -635,6 +635,33 @@ dialog[open] { animation: rise .2s var(--ease); }
 .toast:popover-open { animation: toast-in .2s var(--ease); }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 10px); } }
 
+/* Popups: new messages and notifications for 3 seconds (popups.js). A popover, so
+   they sit above open dialogs. Top right on wide screens, under the top bar on phones. */
+.popups { position: fixed; inset: 16px 16px auto auto; width: min(360px, calc(100vw - 32px)); height: auto; margin: 0; padding: 0; border: 0; background: none; color: var(--text); overflow: visible; }
+.popups:popover-open { display: flex; flex-direction: column; gap: 8px; }
+.popup { display: flex; align-items: center; background: var(--sheet); border: 1px solid var(--line-strong); border-radius: var(--bevel); corner-shape: bevel; box-shadow: var(--lift); animation: popup-in .18s ease-out; }
+.popup.in { animation: none; }
+.popup.leaving { animation: popup-out .14s ease-in forwards; pointer-events: none; }
+@keyframes popup-in { from { transform: translateX(calc(100% + 24px)); } }
+@keyframes popup-out { to { transform: translateX(calc(100% + 24px)); } }
+.popup-link { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 10px 4px 10px 12px; border-radius: var(--bevel); corner-shape: bevel; }
+.popup-link:focus-visible { outline-offset: -2px; }
+.popup-link:hover .popup-name { text-decoration: underline; text-underline-offset: 3px; }
+.popup-face { display: grid; flex: none; }
+.popup-words { display: grid; min-width: 0; line-height: 1.35; }
+.popup-name, .popup-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.popup-name { font-weight: 700; }
+.popup-text { color: var(--muted); font-size: var(--t-s); }
+.popup-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; margin-right: 4px; color: var(--muted); border-radius: var(--bevel); corner-shape: bevel; }
+.popup-close:hover { background: var(--sunken); color: var(--text); }
+.popup-close .icon { width: 18px; height: 18px; }
+@media (max-width: 767px) { .popups { inset: 8px 8px auto; width: auto; } }
+@media (max-width: 760px) { .popups { top: calc(54px + 8px); } } /* below the top bar (--top) */
+/* A short screen (a phone on its side, say) keeps only the newest, clear of the message box. */
+@media (max-height: 520px) { .popup:not(:last-child) { display: none; } }
+@media (prefers-reduced-motion: reduce) { .popup, .popup.leaving { animation: none; } }
+@media (forced-colors: active) { .popup { border-color: CanvasText; } }
+
 /* ─── Notifications ───────────────────────────────────────────────────── */
 .note-list { list-style: none; margin: 0 calc(var(--gutter) * -1); padding: 0; }
 .note { position: relative; display: flex; align-items: center; gap: 12px; padding-right: var(--gutter); transition: background-color .12s; }
