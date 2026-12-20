@@ -126,6 +126,7 @@ const quoted = new Map();   // id -> a post that another post quotes, or null if
 let pendingQuote = "";      // the post being quoted in the composer
 const olderPages = [];      // one function per "Older posts" button
 let hall = null;            // communities.js, loaded after signing in
+let mineGame = null;        // mine.js, loaded when #/mine first opens
 let chatFiles = [];         // files attached to a message being written
 const shownMedia = new Map(); // id -> a post or message on the page, for the photo viewer
 
@@ -189,6 +190,7 @@ const ICONS = {
   sound: "M11 4v16l-7-5V9zM15 8l2 4-2 4M18 5l3 7-3 7",
   copy: "M9 3l11 2-2 12-11-2zM5 8l-1.5 11 11 2",
   game: "M12 3l9 9-9 9-9-9zM9.5 9.5l5 5M14.5 9.5l-5 5",
+  pick: "M3 21l9.5-14.5M6 8l6-5 6 1.5L21 10l-5-3-4.5-.5z",
   shield: "M12 2.5L20 6v8l-8 7.5L4 14V6z",
   logout: "M10 3L4 6v12l6 3M11 7l5 5-5 5M16.5 7l5 5-5 5"
 };
@@ -1220,7 +1222,7 @@ async function renderRail(section) {
 }
 railQuery.addEventListener("change", () => me && renderRail(currentRoute().section));
 
-const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", communities: "/communities", dms: "/dms", friends: "/friends", saved: "/saved", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
+const NAV_PATHS = { home: "/", explore: "/explore", live: "/live", clips: "/clips", channels: "/channels", communities: "/communities", dms: "/dms", friends: "/friends", saved: "/saved", mine: "/mine", notifications: "/notifications", settings: "/settings", moderation: "/moderation" };
 
 $$("#app [data-page]").forEach((btn) =>
   btn.addEventListener("click", (e) => {
@@ -1263,7 +1265,7 @@ async function renderPage(restoreTo = 0) {
   });
   renderSideChannels();
   renderRail(section);
-  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", communities: "Communities", join: "An invitation", dms: "Messages", friends: "Friends", saved: "Saved", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
+  const titles = { home: "Home", explore: "Explore", live: "Live", clips: "Clips", channels: "Channels", c: "Channels", communities: "Communities", join: "An invitation", dms: "Messages", friends: "Friends", saved: "Saved", mine: "Mine", notifications: "Notifications", u: "Profile", p: "Post", settings: "Settings", moderation: "Moderation" };
   const channelName = section === "c" && channels.find((c) => c.id === arg)?.name;
   if (!PUBLIC_PAGES.has(section)) document.title = `${section === "u" && arg ? "@" + arg : section === "t" && arg ? "#" + arg : channelName || titles[section] || "Nothing here"} on RUNE`; // docPage names its own
   $("#layout").classList.toggle("thread", !!(section === "dms" ? arg : section === "communities" && sub));
@@ -1276,7 +1278,7 @@ async function renderPage(restoreTo = 0) {
     home: renderHome, explore: renderExplore, channels: renderChannels, c: () => renderChannel(arg),
     u: () => (["followers", "following", "friends"].includes(sub) ? renderPeople(arg, sub) : renderProfile(arg)), friends: () => renderFriends(arg), t: () => renderTag(arg), saved: renderSaved, p: () => renderPost(arg), live: renderLive, clips: () => renderClips(arg),
     communities: () => hall.renderCommunities(arg, sub), join: () => hall.renderJoin(arg),
-    dms: () => renderDMs(arg), notifications: renderNotifications, settings: renderSettings, moderation: () => renderModeration(arg)
+    dms: () => renderDMs(arg), notifications: renderNotifications, mine: async () => (mineGame ||= await import("./mine.js")).renderMine(), settings: renderSettings, moderation: () => renderModeration(arg)
   };
   // A page returns its HTML, or { html, after } when it needs to run code once shown.
   let result;
@@ -5403,10 +5405,10 @@ async function renderModeration(tab = "reports") {
 
 boot();
 
-// For communities.js. These are live: me, fb and the rest always have their current value there.
+// For communities.js and mine.js. These are live: me, fb and the rest always have their current value there.
 export {
   conversations, startRinging, stopRinging,
-  $, $$, DYES, GONE, Notice, SOUNDS, avatar, blocked, chatBox, checkMayAct, clock, currentRoute, dayHTML, deleteMedia, dropChatFiles, empty, escapeHTML,
-  fail, fb, go, icon, isHidden, isModerator, loadProfiles, loading, logAction, me, mediaHTML, muted, namesIn, openReport, openSheet, openSuspension, pageHead, pageUnsubs,
+  $, $$, DYES, GONE, Notice, SOUNDS, avatar, blocked, chatBox, checkMayAct, clock, confirmed, currentRoute, dayHTML, deleteMedia, dropChatFiles, empty, escapeHTML,
+  fail, fb, go, icon, isHidden, isNetworkError, isModerator, loadProfiles, loading, logAction, me, mediaHTML, muted, namesIn, openReport, openSheet, openSuspension, pageHead, pageUnsubs,
   patchList, plural, profileByUsername, profiles, reasonField, SAFE_ID, safeDocs, renderPage, renderSideChannels, renderToken, richText, sendChat, setBadge, setSafety, takeTurn, toDate, toast, validMedia, wordless
 };

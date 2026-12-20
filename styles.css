@@ -1319,3 +1319,62 @@ button.attach-button { border: 0; background: none; font: inherit; font-size: va
 .updates-note a { color: var(--link); font-weight: 600; }
 .updates-note a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .updates-note .icon-button { margin-left: auto; width: 32px; height: 32px; }
+
+/* ─── Mine (#/mine) ───────────────────────────────────────────────────── */
+/* One flat colour per shard rarity. Each keeps text at 4.5:1 or more on --sheet
+   and --sunken in its theme, and the rarity is always written as a word too. */
+:root {
+  --r-common: #5b6761; --r-uncommon: #2a7339; --r-rare: #1d5f9e; --r-epic: #7a3c9c;
+  --r-superEpic: #a8306a; --r-legendary: #8f5400; --r-mythical: #b0281f; --r-void: #3b2a66;
+}
+:root[data-theme="dark"] {
+  --r-common: #b0bcb5; --r-uncommon: #7fcf8c; --r-rare: #8dbdf0; --r-epic: #cda6ee;
+  --r-superEpic: #f29ac3; --r-legendary: #f0b556; --r-mythical: #ff9b90; --r-void: #d9cffb;
+}
+.r-common { --r: var(--r-common); } .r-uncommon { --r: var(--r-uncommon); } .r-rare { --r: var(--r-rare); } .r-epic { --r: var(--r-epic); }
+.r-superEpic { --r: var(--r-superEpic); } .r-legendary { --r: var(--r-legendary); } .r-mythical { --r: var(--r-mythical); } .r-void { --r: var(--r-void); }
+.mine-page { font-variant-numeric: tabular-nums; }
+.mine-page h3 { font-size: var(--t-m); font-weight: 700; }
+.mine-rate { flex: none; color: var(--muted); font-size: var(--t-s); text-align: right; }
+.mine-rate strong { display: block; color: var(--text); font-size: var(--t-xl); line-height: 1.1; font-weight: 800; }
+.mine-card { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 20px; padding: 16px 12px 16px 18px; background: var(--sunken); overflow-wrap: anywhere; }
+.mine-card h2 { font-size: var(--t-l); line-height: 1.25; font-weight: 700; margin-bottom: 4px; }
+.mine-section { padding: 26px 0 30px; border-top: 1px solid var(--line); }
+.mine-section > h2 { font-size: var(--t-xl); line-height: 1.15; font-weight: 700; margin-bottom: 12px; }
+.mine-list { list-style: none; margin: 0; padding: 0; }
+.mine-list > li + li { border-top: 1px solid var(--line); }
+.mine-shard-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; align-items: center; gap: 4px 14px; padding: 9px 0; }
+.mine-chip { width: 12px; height: 26px; background: var(--r); clip-path: polygon(0 20%, 100% 0, 100% 80%, 0 100%); }
+.mine-name { color: var(--r); font-weight: 700; overflow-wrap: anywhere; }
+.mine-name small { display: block; color: var(--dim); font-size: var(--t-s); font-weight: 400; }
+.mine-count { font-size: var(--t-l); font-weight: 700; text-align: right; }
+.mine-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px 20px; padding: 10px 0; }
+.mine-row > div { flex: 1 1 240px; min-width: 0; }
+.mine-row .outline-button, .mine-shard-row .outline-button, .mine-egg .outline-button { white-space: normal; text-align: center; }
+.mine-page .outline-button.armed { color: var(--madder); border-color: currentColor; }
+.mine-luck { margin-bottom: 18px; max-width: 60ch; }
+.mine-pets { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 22px 16px; }
+.mine-pet { display: grid; gap: 8px; align-content: start; overflow-wrap: anywhere; }
+.mine-pet-art { width: 56px; height: 56px; color: var(--r); }
+.mine-pet.unowned .mine-pet-art { color: var(--line-strong); stroke-width: 1.2; stroke-dasharray: 2 2; }
+.mine-pet strong { font-weight: 700; }
+.mine-pet small { display: block; color: var(--dim); font-size: var(--t-s); }
+.mine-rarity { color: var(--r); font-size: var(--t-s); font-weight: 600; }
+.mine-hatch { margin-top: 22px; padding: 12px 16px; border: 1.5px solid var(--line-strong); font-weight: 600; }
+.mine-egg { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 14rem); gap: 12px 28px; padding: 16px 0; }
+.mine-egg p { margin: 2px 0 12px; }
+.mine-odds { width: 100%; border-collapse: collapse; font-size: var(--t-s); }
+.mine-odds th { padding: 2px 0; color: var(--r); font-weight: 600; text-align: left; }
+.mine-odds td { padding: 2px 0; text-align: right; }
+.mine-odds tr + tr { border-top: 1px solid var(--line); }
+/* Coins stay in view at the foot of the screen, above the phone's tab bar. */
+.mine-coins { position: sticky; bottom: var(--tabs, 0px); z-index: 2; margin: 8px calc(-1 * var(--gutter)) 0; padding: 12px var(--gutter); background: var(--sheet); border-top: 1.5px solid var(--line-strong); }
+.mine-coins > p { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-weight: 600; }
+.mine-coins > p strong { font-size: var(--t-xl); font-weight: 800; }
+.mine-offline { margin-top: 4px; color: var(--warn); font-size: var(--t-s); }
+@media (max-width: 760px) {
+  .mine-pets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mine-egg { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse) { .mine-page .outline-button { min-height: 44px; } }
+@media (forced-colors: active) { .mine-chip { border: 1px solid CanvasText; } }
