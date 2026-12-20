@@ -3202,6 +3202,7 @@ async function deleteAccount(password, say) {
     last.delete(doc(db, "users", uid));
     last.delete(doc(db, "usernames", me.username));
     last.delete(doc(db, "prefs", uid));
+    last.delete(doc(db, "mines", uid));
     Object.keys(LIMITS).forEach((kind) => last.delete(doc(db, "limits", uid, "turns", kind)));
     await last.commit();
     await user.delete();

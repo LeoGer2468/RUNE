@@ -316,6 +316,33 @@ service cloud.firestore {
         && request.resource.data.font in ['rune', 'system', 'book', 'comic', 'hand', 'typewriter', 'easy']
         && request.resource.data.size in ['small', 'default', 'large', 'largest'];
     }
+    // mines/{uid}: someone's idle mining game (#/mine). Private to them. The
+    // numbers are whole and capped; the caps must match mine-math.js. `at` is the
+    // server's time on every save, so time away can't be faked from a clock.
+    match /mines/{id} {
+      function whole(x, max) { return x is int && x >= 0 && x <= max; }
+      function eight(m, max) {
+        return m is map && m.keys().hasOnly(['common', 'uncommon', 'rare', 'epic', 'superEpic', 'legendary', 'mythical', 'void']) && m.keys().hasAll(['common', 'uncommon', 'rare', 'epic', 'superEpic', 'legendary', 'mythical', 'void'])
+          && whole(m.common, max) && whole(m.uncommon, max) && whole(m.rare, max) && whole(m.epic, max)
+          && whole(m.superEpic, max) && whole(m.legendary, max) && whole(m.mythical, max) && whole(m['void'], max);
+      }
+      function sound(d) {
+        return d.keys().hasOnly(['v', 'coins', 'shards', 'workers', 'gear', 'pets', 'at', 'started'])
+          && d.keys().hasAll(['v', 'coins', 'shards', 'workers', 'gear', 'pets', 'at', 'started'])
+          && d.v == 1 && whole(d.coins, 1000000000000000)
+          && eight(d.shards, 1000000000000000)
+          && d.workers is int && d.workers >= 1 && d.workers <= 200
+          && d.gear is map && d.gear.keys().hasOnly(['pick', 'lamp', 'cart']) && d.gear.keys().hasAll(['pick', 'lamp', 'cart'])
+          && whole(d.gear.pick, 50) && whole(d.gear.lamp, 30) && whole(d.gear.cart, 8)
+          && eight(d.pets, 10)
+          && d.at == request.time;
+      }
+      allow read, delete: if signedIn() && uid() == id;
+      allow create: if signedIn() && uid() == id && sound(request.resource.data)
+        && request.resource.data.started == request.time;
+      allow update: if signedIn() && uid() == id && sound(request.resource.data)
+        && request.resource.data.started == resource.data.started;
+    }
     // Channels made by admins, beside the starting ones in channelIds(). A
     // document with a starting channel's id holds an admin's edit of it (name,
     // description, colour); deleting it puts the original back.
