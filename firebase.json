@@ -15,7 +15,10 @@
       "**/.*/**",
       "**/*.log",
       "**/node_modules/**",
-      "worker/**"
+      "worker/**",
+      "package.json",
+      "tests/**",
+      "docs/**"
     ],
     "headers": [
       {
