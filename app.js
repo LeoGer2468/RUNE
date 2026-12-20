@@ -2,7 +2,7 @@
    Access rules are enforced on the server by firestore.rules, not here. */
 
 import { GAME_ICONS } from "./game-icons.js";
-import { popupsOn, setPopupsOn, showPopup } from "./popups.js";
+import { popupsOn, setPopupsOn, showPopup, clearPopups } from "./popups.js";
 
 const SDK = "https://www.gstatic.com/firebasejs/13.4.0";
 
@@ -730,12 +730,19 @@ function newArrivals(seen, ids) {
 }
 
 /* ─── Live listeners & unread badges ──────────────────────────────────── */
+// Popups wait their turn here (see popFrom).
+let popChain = Promise.resolve();
+let popGen = 0; // goes up when the listeners stop, so popups still on their way are dropped
 function stopListeners(includeGlobal = false) {
   pageUnsubs.forEach((u) => u());
   pageUnsubs = [];
   if (includeGlobal) {
     globalUnsubs.forEach((u) => u());
     globalUnsubs = [];
+    // Nothing of this account's pops up after it (signing out runs this).
+    popGen++;
+    popChain = Promise.resolve();
+    clearPopups();
   }
 }
 
@@ -772,11 +779,12 @@ const watching = (cid) => document.hasFocus() && openThread?.cid === cid && !!$(
 // A popup about something someone did, once their profile is in. href and label
 // can depend on the profile (a link to their conversation needs their username).
 // Profiles load side by side, but the popups show in the order things arrived.
-let popChain = Promise.resolve();
 function popFrom(id, key, text, href, label) {
   if (!popupsOn()) return;
+  const gen = popGen;
   const loaded = loadProfiles([id]).catch(console.error);
   popChain = popChain.then(() => loaded).then(() => {
+    if (gen !== popGen) return;
     const p = profiles.get(id) || GONE;
     const of = (x) => (typeof x === "function" ? x(p) : x);
     showPopup({ key, face: avatar(p), name: p.displayName, text, href: of(href), label: label ? of(label) : `${p.displayName} ${text}` });
@@ -809,7 +817,8 @@ function startGlobalListeners() {
       chime("notice");
       // The Notifications page shows them already.
       if (currentRoute().section === "notifications") return;
-      shown.filter((d) => fresh.includes(d.id)).forEach((d) => {
+      // Friend and follow requests pop up from their own listeners below, not twice.
+      shown.filter((d) => fresh.includes(d.id) && !ASKS.includes(d.data().type)).forEach((d) => {
         const n = d.data();
         popFrom(n.actorId, `notice:${d.id}`, SAID[n.type] || "", (p) => noticeHref(n, p), (p) => noticeLine(n, p));
       });
@@ -3404,6 +3413,7 @@ async function renderPost(postId) {
 // The Notifications page, popups and phone notifications all use these.
 const SAID = { like: "liked your post", comment: "wrote back", follow: "started following you", mention: "mentioned you", quote: "quoted your post", room: "wrote to you", friend_request: "asked to be your friend", friend: "accepted your friend request", follow_request: "asked to follow you", follow_ok: "approved your follow request" };
 const PERSONAL = ["follow", "friend_request", "friend", "follow_request", "follow_ok"];
+const ASKS = ["friend_request", "follow_request"]; // notices that come with a request of their own
 const noticeHref = (n, actor) => (n.type === "friend_request" ? "#/friends" : PERSONAL.includes(n.type) ? `#/u/${encodeURIComponent(actor.username)}` : n.type === "room" ? `#/communities/${encodeURIComponent(n.communityId)}/${encodeURIComponent(n.roomId)}` : `#/p/${encodeURIComponent(n.postId)}`);
 const noticeLine = (n, actor) => `${actor.displayName} ${SAID[n.type] || ""}`.trim();
 

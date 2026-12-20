@@ -15,6 +15,9 @@ const box = () => document.getElementById("popups");
 const live = () => document.getElementById("popups-said");
 const cards = () => [...box().querySelectorAll(".popup:not(.leaving)")];
 const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+// Everything outside a modal dialog is inert, so a card over one couldn't be used,
+// and a click on it would land on the dialog's backdrop and close the dialog.
+const modalOpen = () => { try { return !!document.querySelector("dialog:modal"); } catch { return !!document.querySelector("dialog[open]"); } };
 
 // Each card's timer: paused while the pointer is over it or it holds focus,
 // and back to the full 3 seconds once neither is true.
@@ -55,11 +58,24 @@ function fill(card, { face, name, text, href }) {
   card.querySelector(".popup-text").textContent = text;
 }
 
+// Takes every card away at once, and what was said with them: when a modal
+// dialog opens, and when the person signs out.
+export function clearPopups() {
+  const root = box();
+  if (!root) return;
+  root.querySelectorAll(".popup").forEach((card) => { clearTimeout(timers.get(card)); card.remove(); });
+  if (root.matches(":popover-open")) root.hidePopover();
+  live()?.replaceChildren();
+}
+// A dialog opening (showModal sets its open attribute) clears the cards.
+new MutationObserver(() => { if (modalOpen()) clearPopups(); })
+  .observe(document.body, { subtree: true, attributes: true, attributeFilter: ["open"] });
+
 // face is trusted HTML (from avatar()); name, text and label are plain text,
 // always set with textContent, so nothing in them is read as HTML.
 export function showPopup({ key, face, name, text, href, label }) {
   const root = box();
-  if (!root) return;
+  if (!root || modalOpen()) return;
   let card = cards().find((c) => c.dataset.key === key);
   if (card) {
     fill(card, { face, name, text, href });
