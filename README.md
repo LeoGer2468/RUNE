@@ -153,9 +153,9 @@ The Firebase Emulator Suite runs Authentication and Firestore on your computer, 
 firebase emulators:start --only auth,firestore --project demo-rune
 ```
 
-The game's maths has its own tests, which need only Node: run `npm test` (it runs `node --test tests/`).
-
 Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projectId` and any text as the `apiKey`). Data in the emulator disappears when you stop it. No emails are sent: the links to confirm an address or reset a password are printed where the emulator is running.
+
+The game's maths has its own tests, which need only Node: run `npm test` (it runs `node --test tests/`).
 
 ## What works
 

@@ -3,7 +3,7 @@
    mines/{uid}. Time away is always measured with the server's clock: every save
    writes `at` as the server's time, so a device clock can't add mining. */
 
-import { confirmed, empty, fb, icon, isNetworkError, me, pageHead, pageUnsubs, toast } from "./app.js";
+import { confirmed, currentRoute, empty, fb, icon, isNetworkError, me, pageHead, pageUnsubs, toast } from "./app.js";
 import {
   EGGS, GEAR, MAX_PET_LEVEL, MAX_WORKERS, NAMES, PETS, PRICES, RARITIES,
   awayLimitSeconds, digsPerHour, formatNumber, gearCost, hatch, hire, hireCost, luckOf, mineFor, newMine, sell, speedOf, upgrade
@@ -16,15 +16,21 @@ const CATCH_UP_MS = 8000;    // time-away steps taking longer fall back to the p
 const CARD_SECONDS = 60;     // away less than this shows no card
 const ASK_FIRST = new Set(["legendary", "mythical", "void"]); // selling these takes a second press
 
-// A catch-up still finishing, from a page that was hidden or left. Once a
-// time-away save has moved the server's `at`, the time it measured must be
-// added and saved, or it's lost; the next open waits for that (briefly).
-let settling = null;
+// Openings and catch-ups still on their way, from this page or one just left or
+// re-rendered. Once a time-away save has moved the server's `at`, the time it
+// measured must be added and saved, or it's lost; a new opening waits for all
+// of them first, so it never reads a half-done mine.
+const inFlight = new Set();
 function settle(work) {
-  const p = work.catch((e) => { if (!isNetworkError(e)) console.error(e); }).finally(() => { if (settling === p) settling = null; });
-  settling = p;
+  const p = work.catch((e) => { if (!isNetworkError(e)) console.error(e); });
+  inFlight.add(p);
+  p.finally(() => inFlight.delete(p));
   return p;
 }
+// The away card of the last opening, for whichever render of the page is shown:
+// a render that was replaced by a newer one never shows its own.
+let cardWaiting = null;
+const pause = (p, ms) => within(p, ms).catch(() => {}); // waits for p, but no longer than ms
 
 const GEAR_NAMES = { pick: "Pickaxe", lamp: "Lamp", cart: "Cart" };
 // One drawing per pet (common to void), on a 24px grid, in straight strokes only.
@@ -79,12 +85,14 @@ const petsHTML = (m) => RARITIES.map((r, t) => {
     <small>${level ? `Level ${level} · luck +${short(petLuck(r, level))}` : "Not hatched yet"}</small></div></li>`;
 }).join("");
 
-function pageHTML(m, away) {
+const sellLabel = (r) => `Sell<span class="visually-hidden"> all ${lower(r)}</span>`;
+
+function pageHTML(m) {
   const shards = RARITIES.map((r, t) => `<li class="mine-shard-row r-${r}">
       <span class="mine-chip" aria-hidden="true"></span>
       <span class="mine-name">${NAMES[r]}<small>${coinsText(PRICES[t])} each</small></span>
       <span class="mine-count" data-v="count-${r}">${fmt(m.shards[r])}</span>
-      <button class="outline-button" data-mine="sell/${r}">Sell<span class="visually-hidden"> all ${lower(r)}</span></button></li>`).join("");
+      <button class="outline-button" data-mine="sell/${r}">${sellLabel(r)}</button></li>`).join("");
   const gear = Object.keys(GEAR).map((k) => `<li class="mine-row">
       <div><h3>${GEAR_NAMES[k]}</h3><p class="muted"><span data-v="level-${k}"></span> · <span data-v="does-${k}"></span></p></div>
       <button class="outline-button" data-mine="upgrade/${k}"></button></li>`).join("");
@@ -95,7 +103,7 @@ function pageHTML(m, away) {
       ${RARITIES.map((r, t) => `<tr class="r-${r}"><th scope="row">${NAMES[r]}</th><td>${egg.odds[t]}%</td></tr>`).join("")}</table></li>`).join("");
   return `<div class="mine-page">
     ${pageHead("Mine", "Dig for shards. Your mine keeps going while you're away.", `<p class="mine-rate"><strong data-v="rate"></strong> shards an hour</p>`)}
-    <div data-v="card">${away ? awayCard(away) : ""}</div>
+    <div data-v="card"></div>
     <section class="mine-section" aria-labelledby="mine-shards"><h2 id="mine-shards">Shards</h2><ul class="mine-list">${shards}</ul></section>
     <section class="mine-section" aria-labelledby="mine-workers"><h2 id="mine-workers">Workers</h2>
       <div class="mine-row"><div><h3 data-v="workers"></h3><p class="muted" data-v="pace"></p></div><button class="outline-button" data-mine="hire"></button></div></section>
@@ -114,12 +122,11 @@ function pageHTML(m, away) {
 /* ─── The page ────────────────────────────────────────────────────────── */
 export async function renderMine() {
   document.title = "Mine on RUNE";
-  if (settling) await Promise.race([settling, new Promise((done) => setTimeout(done, CATCH_UP_MS))]);
   const offlinePage = () => empty("The mine needs a connection to open.", "Try again once you're back online.");
   const ref = fb.doc(fb.db, "mines", me.id);
 
-  let state, started, away = null;
-  let dirty = false, pending = 0, el = null;
+  let state, started;
+  let dirty = false, pending = 0, el = null, alive = true; // alive: the page hasn't been left
 
   function save() {
     dirty = false;
@@ -128,7 +135,7 @@ export async function renderMine() {
     const slow = setTimeout(() => { if (el) el.offline.hidden = false; }, SLOW_SAVE_MS);
     p.catch((e) => {
       console.error(e);
-      if (!isNetworkError(e)) toast("The mine didn't save. Reload the page to have another go.");
+      if (!isNetworkError(e) && alive && currentRoute().section === "mine") toast("The mine didn't save. Reload the page to have another go.");
     }).finally(() => {
       clearTimeout(slow);
       if (--pending === 0 && el) el.offline.hidden = true;
@@ -152,43 +159,56 @@ export async function renderMine() {
     return seconds >= CARD_SECONDS ? r : null;
   }
 
-  // Opening: load, then mine the time since the last save.
-  let snap;
-  try {
-    snap = await readFresh(ref);
-  } catch (e) {
-    if (isNetworkError(e)) return offlinePage();
-    throw e;
+  // A stored mine with no `at` or `started` is this device's own save that hasn't
+  // reached the server yet: wait for it, then read again, rather than save nulls.
+  async function readSettled() {
+    let snap = await within(readFresh(ref), CATCH_UP_MS);
+    const landed = (d) => !d || (d.at && d.started);
+    if (!landed(snap.data())) {
+      await within(fb.waitForPendingWrites(fb.db), CATCH_UP_MS);
+      snap = await within(readFresh(ref), CATCH_UP_MS);
+      if (!landed(snap.data())) throw new Error("unavailable: the last save hasn't landed");
+    }
+    return snap;
   }
-  try {
+
+  // Opening: load, then mine the time since the last save.
+  async function open() {
+    const snap = await readSettled();
     if (!snap.exists()) {
       state = newMine();
       await within(fb.setDoc(ref, { ...state, at: fb.serverTimestamp(), started: fb.serverTimestamp() }), CATCH_UP_MS);
       started = (await within(readFresh(ref), CATCH_UP_MS)).data().started;
-    } else {
-      const d = snap.data();
-      state = plain(d);
-      started = d.started;
-      // No `at` means a save from a moment ago hasn't reached the server yet: nothing to catch up.
-      if (d.at) {
-        const measuring = serverElapsed(d.at);
-        try {
-          away = catchUp(await within(measuring, CATCH_UP_MS));
-        } catch (e) {
-          // The page won't open, but the save in the steps may still land and move `at`:
-          // add the time away whenever the answer comes, so it isn't lost.
-          settle(measuring.then((seconds) => { catchUp(seconds); save(); }));
-          throw e;
-        }
-      }
-      save();
+      return;
     }
+    const d = snap.data();
+    state = plain(d);
+    started = d.started;
+    const measuring = serverElapsed(d.at);
+    try {
+      const away = catchUp(await within(measuring, CATCH_UP_MS));
+      if (away) cardWaiting = { away, at: performance.now() };
+    } catch (e) {
+      // The page won't open, but the save in the steps may still land and move `at`:
+      // add the time away whenever the answer comes, so it isn't lost.
+      settle(measuring.then((seconds) => { catchUp(seconds); save(); }));
+      throw e;
+    }
+    save();
+  }
+
+  // The whole opening holds the lock, after waiting for whatever held it before.
+  const before = Promise.all([...inFlight]);
+  const opening = (async () => { await pause(before, 3 * CATCH_UP_MS); await open(); })();
+  settle(opening.catch(() => {})); // its errors are dealt with just below
+  try {
+    await opening;
   } catch (e) {
     if (isNetworkError(e)) return offlinePage();
     throw e;
   }
 
-  let running = false, alive = true, catching = null, unseen = null, tickTimer = 0, sayTimer = 0, last = 0, awaySince = 0;
+  let running = false, catching = null, unseen = null, tickTimer = 0, sayTimer = 0, last = 0, awaySince = 0;
 
   function say(text) {
     clearTimeout(sayTimer);
@@ -262,17 +282,26 @@ export async function renderMine() {
   // (which clock changes don't affect) if the server can't be reached in time.
   // Only one runs at a time, and its time is always added and saved, even if the
   // tab was hidden again or the page left meanwhile.
+  // If the hide-save landed (the stored mine has an `at`), the stored mine is
+  // this one or newer from another device, so it carries on from that.
   async function resume() {
-    let seconds = null;
+    let seconds = null, gaveUp = false;
     try {
-      seconds = await within((async () => serverElapsed((await readFresh(ref)).data()?.at))(), CATCH_UP_MS);
+      seconds = await within((async () => {
+        const d = (await readFresh(ref)).data();
+        if (gaveUp) throw new Error("deadline: gave up on the server");
+        if (d?.at) state = plain(d);
+        return serverElapsed(d?.at);
+      })(), CATCH_UP_MS);
     } catch (e) {
+      gaveUp = true;
       if (!isNetworkError(e)) console.error(e);
     }
     if (seconds === null) seconds = (performance.now() - awaySince) / 1000;
     const r = catchUp(seconds);
     save();
     if (!alive) return;
+    el.pets.innerHTML = petsHTML(state);
     update();
     if (document.visibilityState === "hidden") {
       awaySince = performance.now(); // the catch-up covered the time until now
@@ -313,12 +342,18 @@ export async function renderMine() {
       el.heading.focus();
       return;
     }
+    if (catching) return; // an action now would move `at` while time away is being measured
     let next = null, said = "";
     if (kind === "sell" && RARITIES.includes(arg) && state.shards[arg] > 0) {
       if (ASK_FIRST.has(arg) && !confirmed(btn, "Sell all?")) return say(`Press again to sell all ${lower(arg)}.`);
       const n = state.shards[arg];
       const r = sell(state, arg);
       next = r.mine;
+      if (btn.dataset.armed) { // disarm now, so a shard that turns up next takes two presses again
+        delete btn.dataset.armed;
+        btn.classList.remove("armed");
+        btn.innerHTML = sellLabel(arg);
+      }
       said = `Sold ${fmt(n)} ${lower(arg)} for ${coinsText(r.coins)}.`;
     } else if (kind === "hire") {
       next = hire(state);
@@ -349,7 +384,7 @@ export async function renderMine() {
   }
 
   return {
-    html: pageHTML(state, away),
+    html: pageHTML(state),
     after: () => {
       const root = document.querySelector("#page-content .mine-page");
       el = { buttons: {} };
@@ -359,7 +394,9 @@ export async function renderMine() {
       el.heading.tabIndex = -1;
       if (pending) setTimeout(() => { if (pending) el.offline.hidden = false; }, SLOW_SAVE_MS);
       update();
-      if (away) say(awaySay(away));
+      const waiting = cardWaiting;
+      cardWaiting = null;
+      if (waiting && performance.now() - waiting.at < 60000) showAway(waiting.away);
       root.addEventListener("click", onClick);
       document.addEventListener("visibilitychange", onVisibility);
       const saver = setInterval(() => { if (dirty) save(); }, SAVE_MS);
