@@ -1,4 +1,5 @@
-// Firebase: who is asking (ID token checks), and which media their posts use.
+// Firebase: who is asking (ID token checks), which media their posts use, and
+// single documents (for phone notifications).
 // The Worker has no Firebase password of its own. It reads Firestore with the
 // signed-in person's token, so firestore.rules still applies to every read.
 
@@ -67,14 +68,50 @@ export async function requireUser(request, env) {
   return user;
 }
 
+const firestoreHost = (env) => (isEmulator(env) ? "http://127.0.0.1:8080" : "https://firestore.googleapis.com");
+
+// A Firestore REST value as a plain one. Timestamps become milliseconds.
+function plainValue(v) {
+  if ("stringValue" in v) return v.stringValue;
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return Number(v.doubleValue);
+  if ("booleanValue" in v) return v.booleanValue;
+  if ("nullValue" in v) return null;
+  if ("timestampValue" in v) return Date.parse(v.timestampValue.replace(/(\.\d{3})\d+/, "$1"));
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(plainValue);
+  if ("mapValue" in v) return plainFields(v.mapValue.fields);
+  if ("referenceValue" in v) return v.referenceValue;
+  return null; // bytes and geo points: nothing here uses them
+}
+const plainFields = (fields = {}) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, plainValue(v)]));
+
+// Reads one document as the signed-in person, so firestore.rules decide what
+// they may see. Returns null if it doesn't exist or they can't read it.
+// path: segments the caller has already checked, e.g. "calls/<id>".
+export async function getDocument(env, token, path) {
+  const unsure = () => httpError(503, "Couldn't reach the database. Try again.", { retry: true });
+  let res;
+  try {
+    res = await fetch(`${firestoreHost(env)}/v1/projects/${env.PROJECT_ID}/databases/(default)/documents/${path}`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch {
+    throw unsure();
+  }
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw unsure();
+  const doc = await res.json().catch(() => { throw unsure(); });
+  return plainFields(doc.fields);
+}
+
 // Runs one query. Throws if Firestore can't give a complete answer, so callers
 // never mistake "don't know" for "unused".
 // filters: [field, op, value], all of which must hold. everywhere: look in every
 // collection of that name, however deep.
 async function runQuery(env, token, collectionId, fields, filters, everywhere = false) {
-  const host = isEmulator(env) ? "http://127.0.0.1:8080" : "https://firestore.googleapis.com";
   try {
-    const res = await fetch(`${host}/v1/projects/${env.PROJECT_ID}/databases/(default)/documents:runQuery`, {
+    const res = await fetch(`${firestoreHost(env)}/v1/projects/${env.PROJECT_ID}/databases/(default)/documents:runQuery`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       signal: AbortSignal.timeout(15000),

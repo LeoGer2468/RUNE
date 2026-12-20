@@ -145,6 +145,31 @@ Change the percentages in `worker/wrangler.toml`. Nothing in RUNE can change you
 
 Once a day, after someone signs in, the Worker looks through that person's own files and deletes any that are over a day old and not in a post or message. Files in a post that a moderator removed are kept, in case it's put back. It asks Firestore which files are in use (each post and message lists them in `mediaIds`), and deletes nothing if it can't get a clear answer. People who never sign in again aren't cleaned up.
 
+## Phone notifications
+
+When RUNE is closed, new messages, replies, requests, group invitations and calls can arrive as phone (or computer) notifications, using Web Push. The same Worker sends them. After saving a message, notice, invitation or call, the sender's browser calls `POST /push`, and the Worker reads it back from Firestore with the sender's own sign-in to check it's real, theirs, and under 2 minutes old (45 seconds for a call). Each one is sent once. Devices and choices are kept in Workers KV, one record per person (`push:<uid>`), with at most 5 devices each.
+
+Push works only on **https://runeonline.web.app**: a subscription belongs to one address, and the other hosting addresses say so in Settings.
+
+### Set it up
+
+From the `worker` folder:
+
+1. Create the KV namespace, and put the id it prints in `worker/wrangler.toml` (the `PUSH` binding):
+   ```
+   npx wrangler kv namespace create PUSH
+   ```
+2. Make a VAPID key pair (P-256) with Node's WebCrypto. In Git Bash or another POSIX shell, this prints only the public key and pipes the private key straight into the Worker's secret store, so it never appears on screen or in a file:
+   ```bash
+   node -e "crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign']).then(async(k)=>{const raw=new Uint8Array(await crypto.subtle.exportKey('raw',k.publicKey));console.error('Public key: '+Buffer.from(raw).toString('base64url'));process.stdout.write((await crypto.subtle.exportKey('jwk',k.privateKey)).d)})" | npx wrangler secret put VAPID_PRIVATE
+   ```
+3. Put the public key in **two** places: `VAPID_PUBLIC` in `worker/wrangler.toml` and `vapidPublicKey` in `config.js`. It's public. `VAPID_SUBJECT` in `wrangler.toml` stays `https://runeonline.web.app`.
+4. Deploy in this order: the Worker (`npx wrangler deploy`), then the rules (`firebase deploy --only firestore:rules`), then the site (`firebase deploy --only hosting`).
+
+Never print, log or commit the private key. If it leaks, make a new pair: everyone then turns phone notifications on again. Until `PUSH` and `VAPID_PRIVATE` exist, the Worker answers the push routes with "Phone notifications aren't set up yet." and uploads carry on as before.
+
+KV is written only when someone adds or removes a device, changes a choice or their blocked and muted list, or a device turns out to be gone. Never once per notification, because the free plan allows 1,000 KV writes a day.
+
 ## Testing locally without touching real data
 
 The Firebase Emulator Suite runs Authentication and Firestore on your computer, with the real security rules. It needs Java.

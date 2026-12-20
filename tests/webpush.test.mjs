@@ -130,3 +130,20 @@ test("sendPush posts the right headers", async () => {
   });
   assert.equal(failed, 0);
 });
+
+test("vapid JWT is reused until under an hour of it is left", async () => {
+  const { env } = await makeVapidEnv();
+  const endpoint = "https://fcm.googleapis.com/fcm/send/abc";
+  const first = await vapidHeaders(endpoint, env, 1000);
+  assert.deepEqual(await vapidHeaders("https://fcm.googleapis.com/fcm/send/other", env, 1100), first);
+  // Another push service gets its own.
+  assert.notDeepEqual(await vapidHeaders("https://updates.push.services.mozilla.com/wpush/v2/x", env, 1100), first);
+  // exp is 44200; at 41000 only 3200 s are left.
+  const later = await vapidHeaders(endpoint, env, 41000);
+  assert.notDeepEqual(later, first);
+  const claims = JSON.parse(new TextDecoder().decode(fromB64url(/^vapid t=[^.]+\.([^.]+)\./.exec(later.authorization)[1])));
+  assert.equal(claims.exp, 41000 + 43200);
+  // A new key pair never gets the old one's JWT.
+  const { env: other } = await makeVapidEnv();
+  assert.notDeepEqual(await vapidHeaders(endpoint, other, 41000), later);
+});

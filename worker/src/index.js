@@ -6,6 +6,14 @@
 //   POST   /cleanup              delete your own abandoned uploads
 //   GET    /status               are uploads open? (plus credit usage, for admins)
 //
+// Phone notifications (push.js), for the signed-in person's own record only:
+//   POST   /push                 send a message, notice, invite or call they just made
+//   GET    /push/settings        their notification choices
+//   PUT    /push/settings        change choices, or the blocked and muted list
+//   POST   /push/devices         add this device
+//   DELETE /push/devices         forget this device
+//   DELETE /push/all             forget every device and choice (account deletion)
+//
 // Every route needs a Firebase ID token ("Authorization: Bearer …"). Files are
 // stored as rune/<uid>/<random>, and people can only touch their own folder.
 // Viewers load files straight from Cloudinary's CDN, not through here.
@@ -14,6 +22,7 @@ import { json, httpError } from "./http.js";
 import { requireUser, idsInUse } from "./firebase.js";
 import { POSTER, MP4, isConfigured, upload, destroy, makeMp4, listFiles } from "./cloudinary.js";
 import { usageStatus } from "./usage.js";
+import { routePush } from "./push.js";
 
 const MB = 1024 * 1024;
 const ascii = (b, at, text) => [...text].every((ch, i) => b[at + i] === ch.charCodeAt(0));
@@ -70,6 +79,8 @@ export default {
 async function route(request, env, ctx) {
   const { pathname } = new URL(request.url);
   const is = (method, path) => request.method === method && pathname === path;
+  // Push doesn't need media storage, so it's sent on before that check.
+  if (pathname === "/push" || pathname.startsWith("/push/")) return routePush(request, env, ctx, await requireUser(request, env));
   const isDelete = request.method === "DELETE" && pathname.startsWith("/media/");
   if (!is("PUT", "/upload") && !is("POST", "/cleanup") && !is("GET", "/status") && !isDelete) return json({ error: "Not found" }, 404);
 

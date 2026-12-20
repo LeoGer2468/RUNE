@@ -81,18 +81,44 @@ export async function encryptPayload(plaintext, p256dh, auth, opts = {}) {
   return concat(header, record);
 }
 
+// Free Workers get 10 ms of CPU per request, so the imported key and each push
+// service's signed JWT are kept between requests while this copy stays warm.
+const JWT_LIFE = 43200;  // 12 hours (push services allow up to 24)
+const JWT_REUSE = 3600;  // sign a new one once less than an hour is left
+let signingKey = { id: "", key: null };
+const jwts = new Map();  // "<public>|<subject>|<audience>" -> { exp, authorization }
+
+async function vapidKey(env) {
+  const id = `${env.VAPID_PUBLIC}|${env.VAPID_PRIVATE}`;
+  if (signingKey.id !== id) {
+    const key = await subtle.importKey("jwk", privateJwk(env.VAPID_PRIVATE, env.VAPID_PUBLIC), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+    signingKey = { id, key };
+  }
+  return signingKey.key;
+}
+
 // Authorization header for one push service, signed with the VAPID key.
 export async function vapidHeaders(endpoint, env, nowSec) {
+  const aud = new URL(endpoint).origin;
+  const cacheId = `${env.VAPID_PUBLIC}|${env.VAPID_SUBJECT}|${aud}`;
+  const hit = jwts.get(cacheId);
+  const left = hit ? hit.exp - nowSec : 0;
+  if (left > JWT_REUSE && left <= JWT_LIFE) return { authorization: hit.authorization };
+
   const header = b64url(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
-  const claims = b64url(enc.encode(JSON.stringify({ aud: new URL(endpoint).origin, exp: nowSec + 43200, sub: env.VAPID_SUBJECT })));
+  const exp = nowSec + JWT_LIFE;
+  const claims = b64url(enc.encode(JSON.stringify({ aud, exp, sub: env.VAPID_SUBJECT })));
   const unsigned = `${header}.${claims}`;
-  const key = await subtle.importKey("jwk", privateJwk(env.VAPID_PRIVATE, env.VAPID_PUBLIC), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
   // WebCrypto ECDSA signatures are already raw r||s (64 bytes), as JWS wants.
-  const sig = new Uint8Array(await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, enc.encode(unsigned)));
-  return { authorization: `vapid t=${unsigned}.${b64url(sig)}, k=${env.VAPID_PUBLIC}` };
+  const sig = new Uint8Array(await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, await vapidKey(env), enc.encode(unsigned)));
+  const authorization = `vapid t=${unsigned}.${b64url(sig)}, k=${env.VAPID_PUBLIC}`;
+  if (jwts.size > 50) jwts.clear(); // only a handful of push services exist
+  jwts.set(cacheId, { exp, authorization });
+  return { authorization };
 }
 
 // Sends one push. Returns the push service's HTTP status, or 0 on a network error.
+// Throws (before any request) if the device keys or the VAPID settings are malformed.
 export async function sendPush(env, device, payload, opts, fetchFn = fetch) {
   const body = await encryptPayload(enc.encode(JSON.stringify(payload)), device.p256dh, device.auth);
   const { authorization } = await vapidHeaders(device.endpoint, env, Math.floor(Date.now() / 1000));
