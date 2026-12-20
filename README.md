@@ -153,6 +153,8 @@ The Firebase Emulator Suite runs Authentication and Firestore on your computer, 
 firebase emulators:start --only auth,firestore --project demo-rune
 ```
 
+The game's maths has its own tests, which need only Node: run `npm test` (it runs `node --test tests/`).
+
 Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projectId` and any text as the `apiKey`). Data in the emulator disappears when you stop it. No emails are sent: the links to confirm an address or reset a password are printed where the emulator is running.
 
 ## What works
@@ -163,6 +165,7 @@ Then set `useEmulators: true` in `config.js` (and put `demo-rune` as the `projec
 - Sidebar navigation: Home, Explore, Channels, Communities, Clips (once media is set up), Notifications, Messages and Saved, plus your joined channels and communities, Profile and Settings. On phones it's a bottom bar with a slide-in menu
 - Light and dark themes: follows the device by default, or pick one in Settings (remembered per device)
 - **Font and text size** (Settings > Appearance): RUNE, System, Book, Comic, Handwritten, Typewriter or Easy reading (Atkinson Hyperlegible), at four sizes. Only the person who picks one sees it. `theme.js` applies it before the first paint from local storage, and it's kept in a private `prefs/{uid}` document so it follows them to other devices. Web fonts load from Google Fonts only for someone who picked them. The list lives in `theme.js`, `styles.css` (`data-font`) and the `prefs` rules; keep them in step
+- **Mine** (`#/mine`, in the menu): a private idle game. Workers dig shards in eight rarities, coins buy more workers, gear (pickaxe, lamp, cart) and pet eggs, and it keeps mining while the person is away, up to 8 to 24 hours depending on the cart. The page is `mine.js`, loaded only when it opens; the rules of the game are in `mine-math.js`, which has no imports and is tested with `npm test`. Each person's game is one document in the `mines` collection (`mines/{uid}`), readable and writable only by its owner and deleted with the account. Time away is the difference between two server times, so a device clock can't earn extra. Nothing from it shows anywhere else on RUNE
 - Linkable pages with working Back button (`#/u/<username>`, `#/c/<channel>`, `#/explore`, …)
 - Home feed with **For You** (all recent posts) and **Following** (people you follow + channels you've joined)
 - Writing posts from anywhere (Ctrl + Enter publishes; the words of a draft survive a reload), copying or sharing a link to a post, likes, replies, and deleting your own

@@ -23,6 +23,13 @@ const uploadsOn = () => /^https:\/\//.test(window.RUNE_CONFIG?.mediaUrl || "");
 // What changed, newest first: [id, date, title, html]. The first entry's id is
 // what the "RUNE was updated" note on Home compares against, so add new ones at the top.
 export const UPDATES = [
+  ["2026-12-20-a", "2026-12-20", "A mine of your own", () => `${list(
+    "<strong>A new page, Mine.</strong> It's in the menu. Your workers dig for shards, and you can watch the count go up.",
+    "<strong>Eight kinds of shard</strong>, from common to void. The rarer ones are worth more, and you sell them for coins.",
+    "<strong>Coins buy things.</strong> Hire more workers, buy a better pickaxe, lamp or cart, or open an egg to hatch a pet that helps you find rarer shards.",
+    "<strong>It keeps mining while you're away.</strong> When you come back, the page tells you what was found. The cart sets how long it keeps going, from 8 hours up to 24.",
+    "<strong>It's private.</strong> Nobody else can see your mine, and nothing from it shows on your profile or in the feeds."
+  )}`],
   ["2026-12-19-c", "2026-12-19", "Fonts, text size and channel editing", () => `${list(
     "<strong>Pick a font.</strong> Settings › Appearance has seven: RUNE's own, your device's, a book face, Comic, Handwritten, Typewriter, and Easy reading (Atkinson Hyperlegible, made to be easier to read).",
     "<strong>Pick a text size</strong>: small, default, large or largest.",
@@ -206,6 +213,7 @@ export const PAGES = {
         "notifications, which only you can read. Naming someone or quoting them sends them one;",
         "people you've blocked or muted, which only you can read;",
         "the font and text size you picked, which only you can read. It's deleted with your account;",
+        "your mine in the Mine game (shards, coins, workers, gear and pets), which only you can read. It's deleted with your account;",
         "a running count of your recent posts, replies, messages, follows and reports, with a fingerprint of your last few texts. It's used to slow down spam."
       )}`],
       ["messages", "Messages", () => `<p>What you write in a community is stored in Cloud Firestore with your reactions and the time of any edit. In an open community every signed-in member can read it, joined or not. In a private one only its members can, including anyone who joins later. RUNE's moderators can't look inside a private community, but if someone reports a message from it, the report holds its words.</p><p>Direct messages are stored in Cloud Firestore. The security rules let only the two people in a conversation read it; moderators can't. The people who administer RUNE's database can technically reach everything stored in it, messages included. You can't delete a sent message yet.</p>`],
