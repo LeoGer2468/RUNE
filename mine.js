@@ -16,6 +16,16 @@ const CATCH_UP_MS = 8000;    // time-away steps taking longer fall back to the p
 const CARD_SECONDS = 60;     // away less than this shows no card
 const ASK_FIRST = new Set(["legendary", "mythical", "void"]); // selling these takes a second press
 
+// A catch-up still finishing, from a page that was hidden or left. Once a
+// time-away save has moved the server's `at`, the time it measured must be
+// added and saved, or it's lost; the next open waits for that (briefly).
+let settling = null;
+function settle(work) {
+  const p = work.catch((e) => { if (!isNetworkError(e)) console.error(e); }).finally(() => { if (settling === p) settling = null; });
+  settling = p;
+  return p;
+}
+
 const GEAR_NAMES = { pick: "Pickaxe", lamp: "Lamp", cart: "Cart" };
 // One drawing per pet (common to void), on a 24px grid, in straight strokes only.
 const PET_ART = [
@@ -74,7 +84,7 @@ function pageHTML(m, away) {
       <span class="mine-chip" aria-hidden="true"></span>
       <span class="mine-name">${NAMES[r]}<small>${coinsText(PRICES[t])} each</small></span>
       <span class="mine-count" data-v="count-${r}">${fmt(m.shards[r])}</span>
-      <button class="outline-button" data-mine="sell/${r}" aria-label="Sell all ${lower(r)}">Sell</button></li>`).join("");
+      <button class="outline-button" data-mine="sell/${r}">Sell<span class="visually-hidden"> all ${lower(r)}</span></button></li>`).join("");
   const gear = Object.keys(GEAR).map((k) => `<li class="mine-row">
       <div><h3>${GEAR_NAMES[k]}</h3><p class="muted"><span data-v="level-${k}"></span> · <span data-v="does-${k}"></span></p></div>
       <button class="outline-button" data-mine="upgrade/${k}"></button></li>`).join("");
@@ -104,6 +114,7 @@ function pageHTML(m, away) {
 /* ─── The page ────────────────────────────────────────────────────────── */
 export async function renderMine() {
   document.title = "Mine on RUNE";
+  if (settling) await Promise.race([settling, new Promise((done) => setTimeout(done, CATCH_UP_MS))]);
   const offlinePage = () => empty("The mine needs a connection to open.", "Try again once you're back online.");
   const ref = fb.doc(fb.db, "mines", me.id);
 
@@ -159,7 +170,17 @@ export async function renderMine() {
       state = plain(d);
       started = d.started;
       // No `at` means a save from a moment ago hasn't reached the server yet: nothing to catch up.
-      if (d.at) away = catchUp(await within(serverElapsed(d.at), CATCH_UP_MS));
+      if (d.at) {
+        const measuring = serverElapsed(d.at);
+        try {
+          away = catchUp(await within(measuring, CATCH_UP_MS));
+        } catch (e) {
+          // The page won't open, but the save in the steps may still land and move `at`:
+          // add the time away whenever the answer comes, so it isn't lost.
+          settle(measuring.then((seconds) => { catchUp(seconds); save(); }));
+          throw e;
+        }
+      }
       save();
     }
   } catch (e) {
@@ -167,7 +188,7 @@ export async function renderMine() {
     throw e;
   }
 
-  let running = false, alive = true, tickTimer = 0, sayTimer = 0, last = 0, awaySince = 0, resumeToken = 0;
+  let running = false, alive = true, catching = null, unseen = null, tickTimer = 0, sayTimer = 0, last = 0, awaySince = 0;
 
   function say(text) {
     clearTimeout(sayTimer);
@@ -239,30 +260,48 @@ export async function renderMine() {
 
   // Back from a hidden tab: the time-away steps again, or the page's own clock
   // (which clock changes don't affect) if the server can't be reached in time.
+  // Only one runs at a time, and its time is always added and saved, even if the
+  // tab was hidden again or the page left meanwhile.
   async function resume() {
-    const token = ++resumeToken;
     let seconds = null;
     try {
       seconds = await within((async () => serverElapsed((await readFresh(ref)).data()?.at))(), CATCH_UP_MS);
     } catch (e) {
       if (!isNetworkError(e)) console.error(e);
     }
-    if (token !== resumeToken || !alive) return;
     if (seconds === null) seconds = (performance.now() - awaySince) / 1000;
-    showAway(catchUp(seconds));
-    update();
+    const r = catchUp(seconds);
     save();
+    if (!alive) return;
+    update();
+    if (document.visibilityState === "hidden") {
+      awaySince = performance.now(); // the catch-up covered the time until now
+      unseen = r || unseen; // its card waits for the tab to be shown
+      return;
+    }
+    showAway(r || unseen);
+    unseen = null;
     start();
   }
 
   function onVisibility() {
     if (document.visibilityState === "hidden") {
-      resumeToken++; // a catch-up still on its way no longer counts
-      if (!running) return;
+      if (!running) return; // a catch-up on its way notes the time when it lands
       stop();
       awaySince = performance.now();
       save();
-    } else if (!running) resume();
+    } else if (!running && !catching) {
+      catching = settle(resume()).finally(() => { catching = null; });
+    }
+  }
+
+  // A button that just became disabled can't keep focus, so it moves to the
+  // name of its row instead of dropping to the top of the page.
+  function keepFocusNear(btn) {
+    const target = btn.closest("li, .mine-row")?.querySelector("h3, .mine-name");
+    if (!target) return;
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
   }
 
   function onClick(e) {
@@ -276,7 +315,7 @@ export async function renderMine() {
     }
     let next = null, said = "";
     if (kind === "sell" && RARITIES.includes(arg) && state.shards[arg] > 0) {
-      if (ASK_FIRST.has(arg) && !confirmed(btn, "Sell all?")) return;
+      if (ASK_FIRST.has(arg) && !confirmed(btn, "Sell all?")) return say(`Press again to sell all ${lower(arg)}.`);
       const n = state.shards[arg];
       const r = sell(state, arg);
       next = r.mine;
@@ -301,8 +340,10 @@ export async function renderMine() {
       }
     }
     if (!next) return; // not affordable, or at a maximum: nothing changes
+    const hadFocus = document.activeElement === btn;
     state = next;
     update();
+    if (hadFocus && btn.disabled) keepFocusNear(btn);
     say(said);
     save();
   }
@@ -331,7 +372,7 @@ export async function renderMine() {
         clearTimeout(sayTimer);
         root.removeEventListener("click", onClick);
         document.removeEventListener("visibilitychange", onVisibility);
-        save();
+        if (!catching) save(); // a catch-up on its way saves when it lands
       });
     }
   };
