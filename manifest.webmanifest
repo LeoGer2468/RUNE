@@ -1,0 +1,11 @@
+{
+  "name": "RUNE",
+  "short_name": "RUNE",
+  "description": "An independent place to post, read and wander.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#17362e",
+  "theme_color": "#17362e",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
