@@ -19,10 +19,10 @@ USER_QUOTA_MB = "300"
 # (`wrangler secret put VAPID_PRIVATE`, see README) and never goes here.
 VAPID_SUBJECT = "https://runeonline.web.app"
 # The VAPID public key. It must match vapidPublicKey in config.js.
-VAPID_PUBLIC = "REPLACE_AT_DEPLOY"
+VAPID_PUBLIC = "BKx2I-gjMR_kR6Oge2YP6NXXQZkG8YoSuehT268o6y4iYCsT1M_tV_ZYZZJhVp3DYt1CjgFVPholi_JjNPMnwEc"
 
 # Phone notification devices and choices, one key per person (push:<uid>).
 # `npx wrangler kv namespace create PUSH` prints the id to put here.
 [[kv_namespaces]]
 binding = "PUSH"
-id = "REPLACE_AT_DEPLOY"
+id = "48c3dba51364404fb4864c4974142180"

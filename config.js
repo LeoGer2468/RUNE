@@ -27,7 +27,7 @@ window.RUNE_CONFIG = {
   // Phone notifications (Web Push): the worker's public VAPID key (it's public;
   // the private half lives only in the worker's secrets). Leave "" to keep them
   // off. See README.
-  vapidPublicKey: "",
+  vapidPublicKey: "BKx2I-gjMR_kR6Oge2YP6NXXQZkG8YoSuehT268o6y4iYCsT1M_tV_ZYZZJhVp3DYt1CjgFVPholi_JjNPMnwEc",
   // The one address phone notifications work at. Other addresses say so instead.
   pushOrigin: "https://runeonline.web.app"
 };
