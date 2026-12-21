@@ -12,7 +12,7 @@
 
 import { json, httpError } from "./http.js";
 import { getDocument } from "./firebase.js";
-import { sendPush, fromB64url } from "./webpush.js";
+import { sendPush, pushTopic, fromB64url } from "./webpush.js";
 
 export const DEFAULT_TYPES = { messages: true, replies: true, requests: true, follows: true, likes: false };
 
@@ -23,6 +23,7 @@ const CALL_AGE = 45000;  // a call rings for 45 seconds
 // spends 1 (Google's signing keys, in requireUser) + 3 (Firestore reads)
 // + 2 (Cache API check and mark) + 42 pushes + 1 spare = 49.
 const MAX_SENDS = 42;
+const BATCH = 6; // sent at a time: Workers allows 6 open connections
 const MAX_DEVICES = 5;
 const MAX_QUIET = 2000;
 const SEEN_SECONDS = 600;
@@ -140,6 +141,8 @@ function parseEvent(b) {
 const recordKey = (uid) => `push:${uid}`;
 const getRecord = (env, uid) => env.PUSH.get(recordKey(uid), "json");
 const putRecord = (env, uid, rec) => env.PUSH.put(recordKey(uid), JSON.stringify(rec));
+// With no devices left, nothing about this person is kept.
+const keepDevices = (env, uid, rec, devices) => (devices.length ? putRecord(env, uid, { ...rec, devices }) : env.PUSH.delete(recordKey(uid)));
 const typesOf = (rec) => ({ ...DEFAULT_TYPES, ...(isObject(rec?.types) ? rec.types : {}) });
 const publicSettings = (rec) => ({ types: typesOf(rec), showText: rec?.showText !== false });
 
@@ -151,7 +154,11 @@ async function saveSettings(env, uid, b) {
   if (b.quiet !== undefined && (!Array.isArray(b.quiet) || b.quiet.length > MAX_QUIET || !b.quiet.every((q) => typeof q === "string" && UID_RE.test(q)))) {
     throw bad("That list of blocked and muted people isn't valid.");
   }
-  const old = (await getRecord(env, uid)) || { devices: [] };
+  const saved = await getRecord(env, uid);
+  // A blocked and muted list means nothing without a device: the list is sent
+  // again when push is turned on.
+  if (!saved && b.types === undefined && b.showText === undefined) return null;
+  const old = saved || { devices: [] };
   const rec = { ...old };
   if (b.types !== undefined) rec.types = { ...(isObject(old.types) ? old.types : {}), ...b.types };
   if (b.showText !== undefined) rec.showText = b.showText;
@@ -188,9 +195,7 @@ async function removeDevice(env, uid, b) {
   if (!Array.isArray(rec?.devices)) return;
   const devices = rec.devices.filter((x) => x.endpoint !== b.endpoint);
   if (devices.length === rec.devices.length) return;
-  // With no devices left, nothing about this person is kept.
-  if (devices.length) await putRecord(env, uid, { ...rec, devices });
-  else await env.PUSH.delete(recordKey(uid));
+  await keepDevices(env, uid, rec, devices);
 }
 
 /* ─── Sending ─────────────────────────────────────────────────────────── */
@@ -333,15 +338,21 @@ export async function deliver(event, env, user, deps = {}) {
   const left = plans.reduce((n, p) => n + p.devices.length, 0) - sends.length;
   if (left > 0) d.log(`Push: ${left} devices left out of ${key} (limit ${MAX_SENDS})`);
 
-  const statuses = await Promise.all(
-    sends.map(async ({ plan, device }) => {
-      try {
-        return await sendPush(env, device, plan.payload, job.opts, d.fetch);
-      } catch {
-        return 0; // keys that can't be used: not sent, but kept
-      }
-    })
-  );
+  // One batch after another, so if the free plan's CPU limit cuts this short,
+  // only the devices at the end (the oldest) miss out.
+  const opts = sends.length ? { ...job.opts, topic: await pushTopic(job.opts.topic) } : job.opts;
+  const statuses = [];
+  for (let i = 0; i < sends.length; i += BATCH) {
+    statuses.push(...(await Promise.all(
+      sends.slice(i, i + BATCH).map(async ({ plan, device }) => {
+        try {
+          return await sendPush(env, device, plan.payload, opts, d.fetch);
+        } catch {
+          return 0; // keys that can't be used: not sent, but kept
+        }
+      })
+    )));
+  }
 
   // A push service answering 404 or 410 means that device is gone for good.
   const dead = new Map(); // uid -> Set of endpoints
@@ -357,7 +368,7 @@ export async function deliver(event, env, user, deps = {}) {
     const devices = rec.devices.filter((x) => !endpoints.has(x.endpoint));
     if (devices.length === rec.devices.length) continue;
     removed += rec.devices.length - devices.length;
-    await putRecord(env, uid, { ...rec, devices });
+    await keepDevices(env, uid, rec, devices);
   }
 
   return { sent: statuses.filter((s) => s >= 200 && s < 300).length, skipped, removed };

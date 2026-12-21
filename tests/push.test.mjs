@@ -273,6 +273,14 @@ test("drops dead devices", async () => {
   assert.equal(w.kv.writes, 1);
 });
 
+test("removes the whole record when its last device is dead", async () => {
+  const dead = device("bo1");
+  const w = world({ docs: chat(), records: { bo: rec([dead], { quiet: ["cy"] }) }, statusFor: { [dead.endpoint]: 410 } });
+  assert.deepEqual(await deliver(MSG, w.env, SAM, w.deps), { sent: 0, skipped: 0, removed: 1 });
+  assert.equal(w.kv.read("push:bo"), undefined);
+  assert.equal(w.kv.writes, 1);
+});
+
 test("a normal send writes nothing to KV", async () => {
   const w = world({ docs: chat(), records: { bo: rec([device("bo1")]) } });
   await deliver(MSG, w.env, SAM, w.deps);
@@ -294,6 +302,52 @@ test("caps a big group at 42 sends", async () => {
   assert.equal(result.sent, 42);
   const sentTo = new Set(w.calls.map((c) => c.url));
   for (const e of newest) assert.ok(sentTo.has(e), e);
+});
+
+// A group of 20 others with 5 devices each: far more than one event can reach.
+function bigGroup() {
+  const members = ["sam", ...Array.from({ length: 20 }, (_, i) => `m${i}`)];
+  const records = Object.fromEntries(members.slice(1).map((m) => [m, rec([1, 2, 3, 4, 5].map((n) => device(`${m}d${n}`, n)))]));
+  return world({ docs: chat({}, { group: true, name: "Big", members }), records });
+}
+
+test("sends in batches of 6, newest devices first, each batch after the last", async () => {
+  const w = bigGroup();
+  const order = [];
+  let open = 0, most = 0;
+  w.deps.fetch = async (url) => {
+    order.push(url);
+    most = Math.max(most, ++open);
+    // Later ones in a batch answer first, so a batch that isn't awaited would show.
+    await new Promise((r) => setTimeout(r, 6 - (order.length % 6)));
+    open--;
+    return { status: 201 };
+  };
+  assert.equal((await deliver(MSG, w.env, SAM, w.deps)).sent, 42);
+  assert.equal(most, 6);
+  // How recent each device is: everyone's newest (5) goes out before anyone's next (4).
+  const added = order.map((url) => Number(url.slice(-1)));
+  assert.deepEqual(added, [...Array(20).fill(5), ...Array(20).fill(4), 3, 3]);
+});
+
+test("a failing send doesn't stop later batches", async () => {
+  const w = bigGroup();
+  let calls = 0;
+  w.deps.fetch = async () => {
+    if (++calls <= 6) throw new Error("network down");
+    return { status: calls === 8 ? 500 : 201 };
+  };
+  assert.equal((await deliver(MSG, w.env, SAM, w.deps)).sent, 42 - 7);
+  assert.equal(calls, 42);
+});
+
+test("hashes the topic once per event", async (t) => {
+  const w = bigGroup();
+  const digest = t.mock.method(subtle, "digest");
+  await deliver(MSG, w.env, SAM, w.deps);
+  assert.equal(digest.mock.callCount(), 1);
+  const topics = new Set(w.calls.map((c) => c.headers.get("topic")));
+  assert.deepEqual([...topics], [nodeCrypto.createHash("sha256").update("chat:c1").digest("base64url").slice(0, 32)]);
 });
 
 /* ─── routes ──────────────────────────────────────────────────────────── */
@@ -442,6 +496,16 @@ test("unchanged settings aren't written again", async () => {
   const w = world({ records: { sam: rec([device("me1")], { quiet: ["abc"] }) } });
   await routePush(req("PUT", "/push/settings", { quiet: ["abc"] }), w.env, ctx(), SAM, w.deps);
   assert.equal(w.kv.writes, 0);
+});
+
+test("a quiet list alone writes nothing for someone with no record", async () => {
+  const w = world();
+  const res = await routePush(req("PUT", "/push/settings", { quiet: ["abc"] }), w.env, ctx(), SAM, w.deps);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { types: DEFAULT_TYPES, showText: true });
+  assert.equal(w.kv.writes, 0);
+  // It's still checked.
+  assert.equal((await routePush(req("PUT", "/push/settings", { quiet: "abc" }), w.env, ctx(), SAM, w.deps)).status, 400);
 });
 
 test("rejects bad quiet lists", async () => {

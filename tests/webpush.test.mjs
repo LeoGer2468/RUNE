@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import nodeCrypto from "node:crypto";
-import { b64url, fromB64url, encryptPayload, vapidHeaders, sendPush } from "../worker/src/webpush.js";
+import { b64url, fromB64url, encryptPayload, vapidHeaders, sendPush, pushTopic } from "../worker/src/webpush.js";
 
 const subtle = globalThis.crypto.subtle;
 const enc = new TextEncoder();
@@ -103,7 +103,7 @@ test("sendPush posts the right headers", async () => {
     p256dh: b64url(ua.getPublicKey()),
     auth: b64url(nodeCrypto.randomBytes(16)),
   };
-  const opts = { ttl: 45, urgency: "high", topic: "call:abc123" };
+  const opts = { ttl: 45, urgency: "high", topic: await pushTopic("call:abc123") };
 
   const calls = [];
   const status = await sendPush(env, device, { title: "Sam" }, opts, async (url, init) => {

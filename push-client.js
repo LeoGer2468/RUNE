@@ -3,17 +3,17 @@
    /sw.js shows the notifications. Browser globals are read when each function
    runs, so the tests can stand in for them. */
 
-const ENDPOINT_KEY = "rune-push-endpoint"; // the push address this device gave the worker
+const ENDPOINT_KEY = "rune-push-endpoint"; // {uid, endpoint}: the push address this device gave the worker, and for whom
 const QUIET_KEY = "rune-push-quiet";       // SHA-256 of the blocked and muted list last sent
 const MAX_QUIET = 2000;                    // the worker refuses a longer list
 const GIVE_UP = 3000;                      // forgetting a device never waits longer on the worker
 
-let opts = { getToken: null, base: "", vapidKey: "", origin: "" };
+let opts = { getToken: null, getUid: null, base: "", vapidKey: "", origin: "" };
 
-// getToken: () => Promise<Firebase ID token>; base: the worker's URL;
+// getToken: () => Promise<Firebase ID token>; getUid: () => the signed-in person's id; base: the worker's URL;
 // vapidKey: the public VAPID key ("" = push isn't set up); origin: the one site push works on.
-export function initPush({ getToken, base, vapidKey, origin }) {
-  opts = { getToken, base: String(base || "").replace(/\/+$/, ""), vapidKey: String(vapidKey || ""), origin: String(origin || "") };
+export function initPush({ getToken, getUid, base, vapidKey, origin }) {
+  opts = { getToken, getUid, base: String(base || "").replace(/\/+$/, ""), vapidKey: String(vapidKey || ""), origin: String(origin || "") };
 }
 
 /* ─── Small helpers ───────────────────────────────────────────────────── */
@@ -22,6 +22,10 @@ const nav = () => globalThis.navigator || {};
 const stored = (k) => { try { return globalThis.localStorage.getItem(k); } catch { return null; } };
 const store = (k, v) => { try { globalThis.localStorage.setItem(k, v); } catch { /* private window */ } };
 const unstore = (k) => { try { globalThis.localStorage.removeItem(k); } catch { /* private window */ } };
+// Whose subscription this device last registered: { uid, endpoint }, or null.
+const owner = () => { try { return JSON.parse(stored(ENDPOINT_KEY)); } catch { return null; } };
+const own = (uid, endpoint) => store(ENDPOINT_KEY, JSON.stringify({ uid, endpoint }));
+const disown = () => { unstore(ENDPOINT_KEY); unstore(QUIET_KEY); };
 const plain = (message) => new Error(message);
 
 // Resolves with the promise's value, or undefined once `ms` have passed.
@@ -96,6 +100,10 @@ export async function pushState() {
 
 /* ─── On and off ──────────────────────────────────────────────────────── */
 
+// How many times push was turned on here. A clean-up that was still waiting
+// when it changed leaves the subscription alone: it's the new one by then.
+let turnOns = 0;
+
 export async function turnOnPush() {
   if (globalThis.location?.origin !== opts.origin) throw plain("Phone notifications work at runeonline.web.app.");
   if (!opts.vapidKey || !canPush()) throw plain("This browser can't show phone notifications.");
@@ -103,11 +111,18 @@ export async function turnOnPush() {
   const permission = await globalThis.Notification.requestPermission();
   if (permission === "denied") throw plain("Notifications are blocked for RUNE in this browser. Allow them in the browser's site settings, then come back.");
   if (permission !== "granted") throw plain("RUNE needs your OK to show notifications. Turn this on again and choose Allow.");
+  const uid = opts.getUid?.();
   let sub;
   try {
     await nav().serviceWorker.register("/sw.js");
     const reg = await nav().serviceWorker.ready;
-    sub = (await reg.pushManager.getSubscription()) || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(opts.vapidKey) }));
+    turnOns++;
+    sub = await reg.pushManager.getSubscription();
+    if (sub && (!uid || owner()?.uid !== uid)) { // left by someone else: their pushes go to that address
+      await sub.unsubscribe();
+      sub = null;
+    }
+    sub ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(opts.vapidKey) });
   } catch (e) {
     console.error(e);
     throw plain("This browser didn't set up phone notifications. Try again.");
@@ -116,24 +131,29 @@ export async function turnOnPush() {
     await call("POST", "/push/devices", device(sub));
   } catch (e) {
     await sub.unsubscribe().catch(() => {}); // nothing half on
+    disown();
     throw e;
   }
-  store(ENDPOINT_KEY, sub.endpoint);
+  own(uid, sub.endpoint);
   unstore(QUIET_KEY); // the worker may have dropped the old list with the last device: send it again
 }
 
+// Off here whatever the worker said: it drops a dead address at its next push.
 export async function turnOffPush() {
   const sub = await currentSub();
+  disown();
   if (sub) {
-    await call("DELETE", "/push/devices", { endpoint: sub.endpoint });
+    try {
+      await within(GIVE_UP, call("DELETE", "/push/devices", { endpoint: sub.endpoint }));
+    } catch (e) {
+      console.warn("The notification service wasn't told this device is off:", e.message);
+    }
     try {
       await sub.unsubscribe();
     } catch {
       throw plain("This browser didn't turn phone notifications off. Try again.");
     }
   }
-  unstore(ENDPOINT_KEY);
-  unstore(QUIET_KEY);
 }
 
 /* ─── Choices ─────────────────────────────────────────────────────────── */
@@ -142,11 +162,13 @@ export const loadPushSettings = () => call("GET", "/push/settings");
 export const savePushSettings = (partial) => call("PUT", "/push/settings", partial);
 
 // The blocked and muted list, so they never push this person. Sent only when it
-// changed since the last send from this device (or when forced), and only while
-// push is on. A failure is retried at the next change or sign-in.
+// changed since the last send from this device, and only while push is on here.
+// Forced (someone was just blocked or muted), it's always sent: push may be on
+// for this person's phone and not here. A failure is retried at the next change
+// or sign-in.
 export async function syncQuiet(ids, force = false) {
   try {
-    if ((await pushState()) !== "on") return;
+    if (!force && (await pushState()) !== "on") return;
     const list = [...new Set(ids)].sort().slice(0, MAX_QUIET);
     const hash = await sha256(JSON.stringify(list));
     if (!force && stored(QUIET_KEY) === hash) return;
@@ -159,13 +181,25 @@ export async function syncQuiet(ids, force = false) {
 
 // On each sign-in: a subscription the browser replaced (pushsubscriptionchange)
 // has a new address, which the service worker couldn't send without a token.
+// One that isn't this person's was left by whoever used this device before, and
+// goes, so it can't bring them that person's notifications.
 export async function resyncDevice() {
   try {
+    const before = turnOns;
     if ((await pushState()) !== "on") return;
     const sub = await currentSub();
-    if (!sub || sub.endpoint === stored(ENDPOINT_KEY)) return;
+    const uid = opts.getUid?.();
+    if (!sub || !uid || turnOns !== before) return;
+    const last = owner();
+    if (last?.uid !== uid) {
+      disown();
+      await sub.unsubscribe();
+      return;
+    }
+    if (sub.endpoint === last.endpoint) return;
     await call("POST", "/push/devices", device(sub));
-    store(ENDPOINT_KEY, sub.endpoint);
+    own(uid, sub.endpoint);
+    unstore(QUIET_KEY); // the worker may have dropped the old list with the old address: send it again
   } catch (e) {
     console.warn("This device's push address wasn't updated:", e.message);
   }
@@ -175,19 +209,23 @@ export async function resyncDevice() {
 
 // Unsubscribes here whatever the worker said, so a shared phone stops getting
 // this account's pushes. The worker drops a dead address at its next push.
+// The next person may sign in and turn push on before this is done, so what's
+// stored goes first, and their subscription is never touched.
 async function forgetHere(remote) {
-  let sub = null;
-  try {
-    sub = await within(GIVE_UP, currentSub());
-  } catch { /* no service worker here */ }
+  disown();
+  const before = turnOns;
+  const drop = async (sub) => {
+    if (sub && turnOns === before && owner()?.endpoint !== sub.endpoint) await sub.unsubscribe();
+  };
+  const lookup = currentSub().catch(() => null); // null: no service worker here
+  const sub = await within(GIVE_UP, lookup);
+  if (sub === undefined) lookup.then(drop).catch(() => {}); // slow: still unsubscribed once it's known
   try {
     await within(GIVE_UP, remote(sub));
   } catch { /* out of reach: the local part still happens */ }
   try {
-    if (sub) await within(GIVE_UP, sub.unsubscribe());
+    await within(GIVE_UP, drop(sub));
   } catch { /* already gone */ }
-  unstore(ENDPOINT_KEY);
-  unstore(QUIET_KEY);
 }
 
 // On sign-out. Never throws.

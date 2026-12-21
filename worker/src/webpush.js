@@ -117,12 +117,20 @@ export async function vapidHeaders(endpoint, env, nowSec) {
   return { authorization };
 }
 
-// Sends one push. Returns the push service's HTTP status, or 0 on a network error.
+// The Topic header for a tag: a newer push with the same topic replaces one a
+// phone hasn't fetched yet. At most 32 URL-safe characters.
+export async function pushTopic(tag) {
+  return b64url(new Uint8Array(await subtle.digest("SHA-256", enc.encode(tag)))).slice(0, 32);
+}
+
+const SEND_WAIT = 5000; // ms before a push service that doesn't answer is given up on
+
+// Sends one push. opts.topic comes from pushTopic, made once per event.
+// Returns the push service's HTTP status, or 0 on a network error or timeout.
 // Throws (before any request) if the device keys or the VAPID settings are malformed.
 export async function sendPush(env, device, payload, opts, fetchFn = fetch) {
   const body = await encryptPayload(enc.encode(JSON.stringify(payload)), device.p256dh, device.auth);
   const { authorization } = await vapidHeaders(device.endpoint, env, Math.floor(Date.now() / 1000));
-  const topicHash = new Uint8Array(await subtle.digest("SHA-256", enc.encode(opts.topic)));
   try {
     const res = await fetchFn(device.endpoint, {
       method: "POST",
@@ -132,9 +140,10 @@ export async function sendPush(env, device, payload, opts, fetchFn = fetch) {
         "content-type": "application/octet-stream",
         ttl: String(opts.ttl),
         urgency: opts.urgency,
-        topic: b64url(topicHash).slice(0, 32),
+        topic: opts.topic,
       },
       body,
+      signal: AbortSignal.timeout(SEND_WAIT),
     });
     return res.status;
   } catch {

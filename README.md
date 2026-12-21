@@ -168,6 +168,8 @@ From the `worker` folder:
 
 Never print, log or commit the private key. If it leaks, make a new pair: everyone then turns phone notifications on again. Until `PUSH` and `VAPID_PRIVATE` exist, the Worker answers the push routes with "Phone notifications aren't set up yet." and uploads carry on as before.
 
+After deploying, check the CPU time of a message to a big group with `npx wrangler tail`, and lower `MAX_SENDS` in `worker/src/push.js` if it goes over the free plan's 10 ms.
+
 KV is written only when someone adds or removes a device, changes a choice or their blocked and muted list, or a device turns out to be gone. Never once per notification, because the free plan allows 1,000 KV writes a day.
 
 ## Testing locally without touching real data
