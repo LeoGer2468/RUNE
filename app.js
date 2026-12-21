@@ -487,6 +487,7 @@ async function boot() {
     // Phone notifications go through the media Worker, so they need it and a key.
     initPush({
       getToken: () => fb.auth.currentUser.getIdToken(),
+      getUid: () => fb.auth.currentUser?.uid,
       base: mediaBase,
       vapidKey: mediaBase && typeof cfg.vapidPublicKey === "string" ? cfg.vapidPublicKey : "",
       origin: typeof cfg.pushOrigin === "string" ? cfg.pushOrigin : ""
@@ -814,7 +815,8 @@ function popFrom(id, key, text, href, label) {
 function chatPopup(c) {
   const last = c.lastMessage, group = isGroupChat(c), asking = isRequest(c);
   const body = last.body || wordless(last);
-  const said = body.length > 80 ? body.slice(0, 80).trimEnd() + "…" : body;
+  const chars = Array.from(body); // whole characters, so an emoji is never cut in half
+  const said = chars.length > 80 ? chars.slice(0, 80).join("").trimEnd() + "…" : body;
   popFrom(last.senderId, `chat:${c.id}`, asking ? "wants to message you" : group ? `in ${c.name}: ${said}` : said,
     (p) => (group ? `#/dms/+${encodeURIComponent(c.id)}` : p.username ? `#/dms/${encodeURIComponent(p.username)}` : "#/dms"),
     (p) => (asking ? `${p.displayName} wants to message you` : `New message from ${p.displayName}${group ? ` in ${c.name}` : ""}: ${said}`));
@@ -879,7 +881,7 @@ function startGlobalListeners() {
       updateMessageBadge();
       const fresh = newArrivals(heard.invites, groupInvites.filter((i) => !blocked.has(i.from)).map((i) => i.id));
       if (fresh.length) chime("notice");
-      groupInvites.filter((i) => fresh.includes(i.id)).forEach((i) => popFrom(i.from, `invite:${i.id}`, "invited you to a group", "#/dms"));
+      groupInvites.filter((i) => fresh.includes(i.id) && !isHidden(i.from)).forEach((i) => popFrom(i.from, `invite:${i.id}`, "invited you to a group", "#/dms"));
       await loadProfiles(groupInvites.map((i) => i.from)).catch(console.error);
       const list = $("#dm-list");
       if (list) list.innerHTML = conversationListHTML();
@@ -893,7 +895,7 @@ function startGlobalListeners() {
       followAsks = new Set(snap.docs.map((d) => d.data().from).filter((id) => !blocked.has(id)));
       const fresh = newArrivals(heard.follows, [...followAsks]);
       if (fresh.length) chime("notice");
-      fresh.forEach((id) => popFrom(id, `follow-ask:${id}`, "asked to follow you", "#/notifications"));
+      fresh.filter((id) => !isHidden(id)).forEach((id) => popFrom(id, `follow-ask:${id}`, "asked to follow you", "#/notifications"));
       if (currentRoute().section === "notifications" && !$("dialog[open]")) renderPage(window.scrollY);
     },
     (e) => console.error(e)
@@ -912,7 +914,7 @@ function startGlobalListeners() {
       setBadge("friends", friendsIn.size);
       const fresh = newArrivals(heard.asks, [...friendsIn]);
       if (fresh.length) chime("notice");
-      fresh.forEach((id) => popFrom(id, `friend-ask:${id}`, "asked to be your friend", "#/friends"));
+      fresh.filter((id) => !isHidden(id)).forEach((id) => popFrom(id, `friend-ask:${id}`, "asked to be your friend", "#/friends"));
       if (currentRoute().section === "friends" && !$("dialog[open]")) renderPage(window.scrollY);
     },
     (e) => console.error(e)
