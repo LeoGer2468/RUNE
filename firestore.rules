@@ -844,8 +844,12 @@ service cloud.firestore {
     // follow (mentions and quotes come just after), with an id tied to that
     // action so it can't be faked or repeated.
     match /notifications/{nid} {
-      // The actor already knows what they did, and the push service reads the notice with their token.
-      allow read: if signedIn() && (resource.data.recipientId == uid() || resource.data.actorId == uid());
+      // The actor can read one notice back for 3 minutes, because the push service
+      // reads it with their token. Later it would only tell them whether the
+      // recipient has read it. Only the recipient can list them.
+      allow get: if signedIn() && (resource.data.recipientId == uid()
+        || (resource.data.actorId == uid() && request.time < resource.data.createdAt + duration.value(3, 'm')));
+      allow list: if signedIn() && resource.data.recipientId == uid();
       allow update: if signedIn() && resource.data.recipientId == uid()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
         && request.resource.data.read == true;
