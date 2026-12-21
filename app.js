@@ -584,7 +584,7 @@ async function enterApp(user) {
     upkeepMine();
     showApp();
     startMedia();
-    resyncDevice().then(() => syncQuiet([...blocked, ...muted]));
+    resyncDevice([...blocked, ...muted]).then(() => syncQuiet([...blocked, ...muted]));
   } catch (e) {
     fail(e, "Your profile didn't load, so you've been logged out. Try again.");
     forgetDevice(); // not waited on: the sign-out shouldn't wait for the worker
@@ -2986,8 +2986,7 @@ async function setPush(box) {
   // turnOnPush asks for permission before anything else, while the tap still counts.
   try {
     if (on) {
-      await turnOnPush();
-      syncQuiet([...blocked, ...muted], true);
+      await turnOnPush([...blocked, ...muted]);
       toast("Phone notifications are on for this device");
     } else {
       await turnOffPush();

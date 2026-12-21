@@ -95,7 +95,7 @@ export async function routePush(request, env, ctx, user, deps = {}) {
         return json({ ok: true }, 202);
       }
       case "GET /push/settings":
-        return json(publicSettings(await getRecord(env, user.uid)));
+        return json(await loadSettings(env, user.uid));
       case "PUT /push/settings":
         return json(publicSettings(await saveSettings(env, user.uid, await readBody(request))));
       case "POST /push/devices":
@@ -146,7 +146,14 @@ const keepDevices = (env, uid, rec, devices) => (devices.length ? putRecord(env,
 const typesOf = (rec) => ({ ...DEFAULT_TYPES, ...(isObject(rec?.types) ? rec.types : {}) });
 const publicSettings = (rec) => ({ types: typesOf(rec), showText: rec?.showText !== false });
 
-async function saveSettings(env, uid, b) {
+// "saved: false" says these are only the defaults, so a device that remembers
+// the person's own choices keeps those instead.
+async function loadSettings(env, uid) {
+  const rec = await getRecord(env, uid);
+  return rec ? publicSettings(rec) : { ...publicSettings(rec), saved: false };
+}
+
+function checkChoices(b) {
   if (b.types !== undefined && (!isObject(b.types) || Object.entries(b.types).some(([k, v]) => !Object.hasOwn(DEFAULT_TYPES, k) || typeof v !== "boolean"))) {
     throw bad("Those notification choices aren't valid.");
   }
@@ -154,6 +161,10 @@ async function saveSettings(env, uid, b) {
   if (b.quiet !== undefined && (!Array.isArray(b.quiet) || b.quiet.length > MAX_QUIET || !b.quiet.every((q) => typeof q === "string" && UID_RE.test(q)))) {
     throw bad("That list of blocked and muted people isn't valid.");
   }
+}
+
+async function saveSettings(env, uid, b) {
+  checkChoices(b);
   const saved = await getRecord(env, uid);
   // A blocked and muted list means nothing without a device: the list is sent
   // again when push is turned on.
@@ -176,17 +187,25 @@ function keyBytes(s) {
   }
 }
 
+// A device registering again brings the choices it remembers and the quiet list,
+// because the record goes with the last device. All in one write.
 async function addDevice(env, uid, b, now) {
   const { endpoint } = b;
   if (typeof endpoint !== "string" || endpoint.length > 2048 || !ENDPOINT_RE.test(endpoint)) throw bad("That isn't a push address RUNE can use.");
   const p256dh = keyBytes(b.keys?.p256dh), auth = keyBytes(b.keys?.auth);
   if (!p256dh || p256dh.length !== 65 || p256dh[0] !== 0x04 || !auth || auth.length !== 16) throw bad("That device's push keys aren't valid.");
+  checkChoices(b);
   const rec = (await getRecord(env, uid)) || {};
   const devices = (Array.isArray(rec.devices) ? rec.devices : []).filter((x) => x.endpoint !== endpoint);
   const unpadded = (k) => k.replace(/=+$/, "");
   devices.push({ endpoint, p256dh: unpadded(b.keys.p256dh), auth: unpadded(b.keys.auth), added: now });
   devices.sort((x, y) => (x.added || 0) - (y.added || 0)); // oldest first
-  await putRecord(env, uid, { ...rec, devices: devices.slice(-MAX_DEVICES) });
+  const next = { ...rec, devices: devices.slice(-MAX_DEVICES) };
+  // Choices already stored win: another device may have changed them since.
+  if (b.types !== undefined) next.types = { ...b.types, ...(isObject(rec.types) ? rec.types : {}) };
+  if (b.showText !== undefined && rec.showText === undefined) next.showText = b.showText;
+  if (b.quiet !== undefined) next.quiet = [...new Set(b.quiet)];
+  await putRecord(env, uid, next);
 }
 
 async function removeDevice(env, uid, b) {

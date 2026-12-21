@@ -326,8 +326,10 @@ test("sends in batches of 6, newest devices first, each batch after the last", a
   assert.equal((await deliver(MSG, w.env, SAM, w.deps)).sent, 42);
   assert.equal(most, 6);
   // How recent each device is: everyone's newest (5) goes out before anyone's next (4).
+  // Within a batch, whichever is encrypted first goes first.
   const added = order.map((url) => Number(url.slice(-1)));
-  assert.deepEqual(added, [...Array(20).fill(5), ...Array(20).fill(4), 3, 3]);
+  const batches = Array.from({ length: 7 }, (_, i) => added.slice(i * 6, i * 6 + 6).sort((a, b) => b - a));
+  assert.deepEqual(batches.flat(), [...Array(20).fill(5), ...Array(20).fill(4), 3, 3]);
 });
 
 test("a failing send doesn't stop later batches", async () => {
@@ -406,6 +408,37 @@ test("adds a device", async () => {
   // The same endpoint again replaces it.
   await routePush(req("POST", "/push/devices", sub(d)), w.env, ctx(), SAM, w.deps);
   assert.equal(w.kv.read("push:sam").devices.length, 1);
+});
+
+test("a device can bring its choices and quiet list, in one write", async () => {
+  const w = world();
+  const d = device("me1");
+  const res = await routePush(req("POST", "/push/devices", { ...sub(d), types: { likes: true }, showText: false, quiet: ["bo", "bo"] }), w.env, ctx(), SAM, w.deps);
+  assert.equal(res.status, 201);
+  assert.equal(w.kv.writes, 1);
+  assert.deepEqual(w.kv.read("push:sam"), { devices: [{ endpoint: d.endpoint, p256dh: d.p256dh, auth: d.auth, added: NOW }], types: { likes: true }, showText: false, quiet: ["bo"] });
+});
+
+test("choices already stored win over a device's; its quiet list replaces the stored one", async () => {
+  const w = world({ records: { sam: rec([device("me1")], { types: { likes: false }, showText: false, quiet: ["old"] }) } });
+  await routePush(req("POST", "/push/devices", { ...sub(device("me2")), types: { likes: true, follows: false }, showText: true, quiet: ["bo"] }), w.env, ctx(), SAM, w.deps);
+  const got = w.kv.read("push:sam");
+  assert.equal(got.showText, false);
+  assert.deepEqual(got.types, { likes: false, follows: false }); // follows was never stored, so the device's stands
+  assert.deepEqual(got.quiet, ["bo"]);
+  assert.equal(got.devices.length, 2);
+  assert.equal(w.kv.writes, 1);
+});
+
+test("a device's bad choices are refused as PUT refuses them", async () => {
+  const w = world();
+  for (const extra of [{ types: { spam: true } }, { types: { likes: "yes" } }, { types: [] }, { showText: "no" }, { quiet: "abc" }, { quiet: ["a/b"] }, { quiet: Array.from({ length: 2001 }, (_, i) => `u${i}`) }]) {
+    const post = await routePush(req("POST", "/push/devices", { ...sub(device("x")), ...extra }), w.env, ctx(), SAM, w.deps);
+    const put = await routePush(req("PUT", "/push/settings", extra), w.env, ctx(), SAM, w.deps);
+    assert.equal(post.status, 400, JSON.stringify(extra).slice(0, 40));
+    assert.deepEqual([post.status, await post.json()], [put.status, await put.json()]);
+  }
+  assert.equal(w.kv.writes, 0);
 });
 
 test("accepts each push service", async () => {
@@ -489,7 +522,7 @@ test("settings round trip", async () => {
 test("settings default when there's no record", async () => {
   const w = world();
   const res = await routePush(req("GET", "/push/settings"), w.env, ctx(), SAM, w.deps);
-  assert.deepEqual(await res.json(), { types: DEFAULT_TYPES, showText: true });
+  assert.deepEqual(await res.json(), { types: DEFAULT_TYPES, showText: true, saved: false }); // so a device keeps what it remembers
 });
 
 test("unchanged settings aren't written again", async () => {
@@ -544,7 +577,7 @@ test("push is routed before the media storage check", async () => {
   assert.equal((await off.json()).error, "Phone notifications aren't set up yet.");
   const on = await call({ ...base, ...vapid, PUSH: memKV() });
   assert.equal(on.status, 200);
-  assert.deepEqual(await on.json(), { types: DEFAULT_TYPES, showText: true });
+  assert.deepEqual(await on.json(), { types: DEFAULT_TYPES, showText: true, saved: false });
 });
 
 /* ─── getDocument ─────────────────────────────────────────────────────── */

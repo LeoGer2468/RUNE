@@ -2,7 +2,7 @@ import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { initPush, pushState, turnOnPush, turnOffPush, syncQuiet, forgetDevice, forgetAccount, resyncDevice, announce } from "../push-client.js";
+import { initPush, pushState, turnOnPush, turnOffPush, loadPushSettings, savePushSettings, syncQuiet, forgetDevice, forgetAccount, resyncDevice, announce } from "../push-client.js";
 import { routePush } from "../worker/src/push.js";
 
 const SITE = "https://runeonline.web.app";
@@ -85,7 +85,7 @@ function workerFetch(kv) {
     VAPID_PRIVATE: "set",
     PUSH: {
       get: async (k) => (kv.has(k) ? JSON.parse(kv.get(k)) : null),
-      put: async (k, v) => void kv.set(k, v),
+      put: async (k, v) => { kv.writes = (kv.writes || 0) + 1; kv.set(k, v); },
       delete: async (k) => void kv.delete(k)
     }
   };
@@ -119,16 +119,25 @@ test("pushState says unsupported with no key, and makes no network calls", async
 test("pushState says blocked, on and off", async () => {
   browser({ permission: "denied" });
   assert.equal(await pushState(), "blocked");
-  browser({ sub: "https://fcm.googleapis.com/fcm/send/abc" });
+  browser({ sub: ENDPOINT, storage: { "rune-push-endpoint": owned(ENDPOINT) } });
   assert.equal(await pushState(), "on");
   browser();
+  assert.equal(await pushState(), "off");
+});
+
+test("pushState says off for a subscription that isn't this person's", async () => {
+  for (const storage of [{ "rune-push-endpoint": owned(ENDPOINT, THEM) }, {}, { "rune-push-endpoint": "not json" }]) {
+    browser({ sub: ENDPOINT, storage });
+    assert.equal(await pushState(), "off");
+  }
+  browser({ sub: ENDPOINT, storage: { "rune-push-endpoint": "{}" }, uid: null }); // nobody signed in
   assert.equal(await pushState(), "off");
 });
 
 /* ─── syncQuiet ───────────────────────────────────────────────────────── */
 
 test("syncQuiet sends only on change", async () => {
-  browser({ sub: "https://fcm.googleapis.com/fcm/send/abc" });
+  browser({ sub: ENDPOINT, storage: { "rune-push-endpoint": owned(ENDPOINT) } });
   await syncQuiet(["bbbbbbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
   await syncQuiet(["aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"]); // same list, other order
   assert.equal(fetches.length, 1);
@@ -162,11 +171,113 @@ test("a mute made before push was on is saved once it's turned on", async () => 
   browser({ fetchImpl: workerFetch(kv) });
   await syncQuiet(["bo"], true);
   assert.equal(kv.size, 0); // no record yet, so nothing is kept
-  await turnOnPush();
-  await syncQuiet(["bo"]); // the same list, not forced: it mustn't be skipped as unchanged
+  await turnOnPush(["bo"]);
   const rec = JSON.parse(kv.get(`push:${ME}`));
   assert.deepEqual(rec.quiet, ["bo"]);
   assert.equal(rec.devices.length, 1);
+});
+
+test("turning on makes one write, with the quiet list in it", async () => {
+  const kv = new Map();
+  browser({ fetchImpl: workerFetch(kv) });
+  await turnOnPush(["cy", "bo", "bo"]);
+  assert.equal(kv.writes, 1);
+  assert.deepEqual(JSON.parse(kv.get(`push:${ME}`)).quiet, ["bo", "cy"]);
+  await syncQuiet(["bo", "cy"]); // already sent
+  assert.deepEqual(fetches.map((f) => f.method), ["POST"]);
+});
+
+/* ─── Remembered choices ──────────────────────────────────────────────── */
+
+const REPLACED = "https://fcm.googleapis.com/fcm/send/replaced";
+const saved = (kv) => JSON.parse(kv.get(`push:${ME}`));
+
+// Push on, message text hidden, then the worker drops the record with its last device.
+async function hiddenThenDropped() {
+  const kv = new Map();
+  browser({ fetchImpl: workerFetch(kv) });
+  await turnOnPush(["bo"]);
+  await savePushSettings({ showText: false });
+  assert.equal(saved(kv).showText, false);
+  kv.clear();
+  return kv;
+}
+
+test("hidden message text stays hidden when a replaced address registers again", async () => {
+  const kv = await hiddenThenDropped();
+  current = fakeSub(REPLACED);
+  kv.writes = 0;
+  await resyncDevice(["bo"]);
+  assert.equal(kv.writes, 1);
+  assert.equal(saved(kv).showText, false);
+  assert.deepEqual(saved(kv).quiet, ["bo"]);
+  assert.deepEqual(saved(kv).devices.map((d) => d.endpoint), [REPLACED]);
+  const before = fetches.length;
+  await syncQuiet(["bo"]); // already sent
+  assert.equal(fetches.length, before);
+});
+
+test("opening Settings with no record kept doesn't bring message text back", async () => {
+  const kv = await hiddenThenDropped();
+  assert.equal((await loadPushSettings()).showText, false); // not the worker's default
+  await savePushSettings({ types: { likes: true } });
+  assert.equal(saved(kv).showText, false);
+  assert.equal(saved(kv).types.likes, true);
+  assert.equal((await loadPushSettings()).showText, false);
+  current = fakeSub(REPLACED);
+  await resyncDevice(["bo"]);
+  assert.equal(saved(kv).showText, false);
+});
+
+test("a choice saved with a record kept sends only what changed", async () => {
+  browser({ fetchImpl: workerFetch(new Map()) });
+  await turnOnPush([]);
+  await loadPushSettings();
+  await savePushSettings({ types: { likes: true } });
+  assert.deepEqual(fetches.at(-1).body, { types: { likes: true } });
+});
+
+test("remembered choices go on sign-out, account deletion and turning push off", async () => {
+  for (const leave of [forgetDevice, forgetAccount, turnOffPush]) {
+    await hiddenThenDropped();
+    assert.equal(JSON.parse(localStorage.getItem("rune-push-choices")).showText, false);
+    await leave();
+    assert.equal(localStorage.getItem("rune-push-choices"), null, leave.name);
+  }
+});
+
+test("choices that load after a sign-out aren't remembered", async () => {
+  let answer;
+  browser({
+    sub: ENDPOINT,
+    storage: { "rune-push-endpoint": owned(ENDPOINT) },
+    fetchImpl: (url, init) => (init.method === "GET" ? new Promise((r) => (answer = r)) : new Response("{}"))
+  });
+  const loading = loadPushSettings();
+  await flush();
+  await forgetDevice();
+  answer(new Response(JSON.stringify({ types: {}, showText: false })));
+  await loading;
+  assert.equal(localStorage.getItem("rune-push-choices"), null);
+});
+
+test("someone else's remembered choices, or broken ones, are never sent", async () => {
+  for (const choices of [JSON.stringify({ uid: THEM, types: { likes: true }, showText: false }), "not json", JSON.stringify({ uid: ME, types: "x", showText: 1 })]) {
+    browser({ sub: REPLACED, storage: { "rune-push-endpoint": owned(ENDPOINT), "rune-push-choices": choices } });
+    await resyncDevice(["bo"]);
+    assert.deepEqual(fetches[0].body, { endpoint: REPLACED, keys: KEYS, quiet: ["bo"] });
+  }
+});
+
+test("a failed turn-on keeps the remembered choices for the next try", async () => {
+  const kv = await hiddenThenDropped();
+  current = null; // the browser dropped the subscription
+  const online = globalThis.fetch;
+  define("fetch", offline);
+  await assert.rejects(turnOnPush(["bo"]), /out of reach/);
+  define("fetch", online);
+  await turnOnPush(["bo"]);
+  assert.equal(saved(kv).showText, false);
 });
 
 /* ─── Turning on and off ──────────────────────────────────────────────── */
@@ -351,15 +462,14 @@ test("a sign-out still waiting on the worker leaves the next person's subscripti
 
 test("resyncDevice re-registers this person's changed endpoint", async () => {
   browser({ sub: "new", storage: { "rune-push-endpoint": owned("old"), "rune-push-quiet": "hash" } });
-  await resyncDevice();
+  await resyncDevice(["bo"]);
   assert.equal(fetches.length, 1);
   assert.equal(fetches[0].method, "POST");
   assert.equal(fetches[0].url, `${BASE}/push/devices`);
-  assert.deepEqual(fetches[0].body, { endpoint: "new", keys: KEYS });
+  assert.deepEqual(fetches[0].body, { endpoint: "new", keys: KEYS, quiet: ["bo"] });
   assert.deepEqual(storedOwner(), { uid: ME, endpoint: "new" });
-  // The worker may have dropped the whole record with the old address.
-  assert.equal(localStorage.getItem("rune-push-quiet"), null);
-  await resyncDevice(); // now it matches
+  await syncQuiet(["bo"]); // went with the device
+  await resyncDevice(["bo"]); // now it matches
   assert.equal(fetches.length, 1);
   assert.deepEqual(events, []);
 });
@@ -372,7 +482,7 @@ test("resyncDevice drops a subscription someone else left, and never registers i
     assert.deepEqual(events, [["unsubscribe", ENDPOINT]]);
     assert.equal(localStorage.getItem("rune-push-endpoint"), null);
     assert.equal(localStorage.getItem("rune-push-quiet"), null);
-    assert.equal(await pushState(), "off");
+    assert.equal(current, null);
   }
 });
 

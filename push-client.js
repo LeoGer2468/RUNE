@@ -5,6 +5,7 @@
 
 const ENDPOINT_KEY = "rune-push-endpoint"; // {uid, endpoint}: the push address this device gave the worker, and for whom
 const QUIET_KEY = "rune-push-quiet";       // SHA-256 of the blocked and muted list last sent
+const CHOICES_KEY = "rune-push-choices";   // {uid, types, showText}: the choices last loaded or saved here
 const MAX_QUIET = 2000;                    // the worker refuses a longer list
 const GIVE_UP = 3000;                      // forgetting a device never waits longer on the worker
 
@@ -26,6 +27,20 @@ const unstore = (k) => { try { globalThis.localStorage.removeItem(k); } catch { 
 const owner = () => { try { return JSON.parse(stored(ENDPOINT_KEY)); } catch { return null; } };
 const own = (uid, endpoint) => store(ENDPOINT_KEY, JSON.stringify({ uid, endpoint }));
 const disown = () => { unstore(ENDPOINT_KEY); unstore(QUIET_KEY); };
+const isMine = (uid) => !!uid && owner()?.uid === uid;
+
+// The worker forgets a person's choices with their last device, so this device
+// remembers them, and hidden message text can't come back by itself.
+function remembered(uid) {
+  try {
+    const c = JSON.parse(stored(CHOICES_KEY));
+    if (uid && c?.uid === uid && c.types && typeof c.types === "object" && typeof c.showText === "boolean") return { types: c.types, showText: c.showText };
+  } catch { /* nothing usable kept */ }
+  return null;
+}
+function remember(uid, { types, showText }) {
+  if (isMine(uid)) store(CHOICES_KEY, JSON.stringify({ uid, types, showText })); // not after a sign-out
+}
 const plain = (message) => new Error(message);
 
 // Resolves with the promise's value, or undefined once `ms` have passed.
@@ -77,15 +92,32 @@ async function call(method, path, body) {
   return data;
 }
 
-const device = (sub) => {
+const quietList = (ids) => [...new Set(ids)].sort().slice(0, MAX_QUIET);
+const quietHash = (list) => sha256(JSON.stringify(list));
+
+// Gives the worker this device, with the remembered choices and the blocked and
+// muted list in the same request, and notes whose it is.
+async function register(sub, uid, ids) {
   const { endpoint, keys = {} } = sub.toJSON();
-  return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
-};
+  const quiet = ids && quietList(ids);
+  const hash = quiet && (await quietHash(quiet));
+  await call("POST", "/push/devices", { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth }, ...remembered(uid), ...(quiet && { quiet }) });
+  own(uid, endpoint);
+  if (hash) store(QUIET_KEY, hash);
+  else unstore(QUIET_KEY); // not sent: the next sign-in sends it
+}
 
 /* ─── State ───────────────────────────────────────────────────────────── */
 
 // "other-host" | "unsupported" | "ios-install" | "blocked" | "on" | "off"
+// "on" is for this person: a subscription someone else left here is "off".
 export async function pushState() {
+  const state = await deviceState();
+  return state === "on" && !isMine(opts.getUid?.()) ? "off" : state;
+}
+
+// The same, whoever the subscription belongs to.
+async function deviceState() {
   if (globalThis.location?.origin !== opts.origin) return "other-host";
   if (!opts.vapidKey) return "unsupported"; // not set up yet: nothing would arrive, so no steps and no switch
   if (isIOS() && !isStandalone()) return "ios-install"; // iOS offers push only to Home Screen apps
@@ -104,7 +136,8 @@ export async function pushState() {
 // when it changed leaves the subscription alone: it's the new one by then.
 let turnOns = 0;
 
-export async function turnOnPush() {
+// ids: everyone blocked or muted, sent with the device.
+export async function turnOnPush(ids) {
   if (globalThis.location?.origin !== opts.origin) throw plain("Phone notifications work at runeonline.web.app.");
   if (!opts.vapidKey || !canPush()) throw plain("This browser can't show phone notifications.");
   // Asked first, while the tap that turned it on still counts: Safari only asks inside one.
@@ -118,7 +151,7 @@ export async function turnOnPush() {
     const reg = await nav().serviceWorker.ready;
     turnOns++;
     sub = await reg.pushManager.getSubscription();
-    if (sub && (!uid || owner()?.uid !== uid)) { // left by someone else: their pushes go to that address
+    if (sub && !isMine(uid)) { // left by someone else: their pushes go to that address
       await sub.unsubscribe();
       sub = null;
     }
@@ -128,20 +161,19 @@ export async function turnOnPush() {
     throw plain("This browser didn't set up phone notifications. Try again.");
   }
   try {
-    await call("POST", "/push/devices", device(sub));
+    await register(sub, uid, ids);
   } catch (e) {
     await sub.unsubscribe().catch(() => {}); // nothing half on
     disown();
     throw e;
   }
-  own(uid, sub.endpoint);
-  unstore(QUIET_KEY); // the worker may have dropped the old list with the last device: send it again
 }
 
 // Off here whatever the worker said: it drops a dead address at its next push.
 export async function turnOffPush() {
   const sub = await currentSub();
   disown();
+  unstore(CHOICES_KEY);
   if (sub) {
     try {
       await within(GIVE_UP, call("DELETE", "/push/devices", { endpoint: sub.endpoint }));
@@ -158,8 +190,26 @@ export async function turnOffPush() {
 
 /* ─── Choices ─────────────────────────────────────────────────────────── */
 
-export const loadPushSettings = () => call("GET", "/push/settings");
-export const savePushSettings = (partial) => call("PUT", "/push/settings", partial);
+let unsaved = false; // the worker had no choices at the last load, only the defaults
+
+export async function loadPushSettings() {
+  const uid = opts.getUid?.();
+  const got = await call("GET", "/push/settings");
+  const kept = got.saved === false ? remembered(uid) : null;
+  unsaved = !!kept;
+  if (kept) return kept;
+  remember(uid, got);
+  return got;
+}
+
+export async function savePushSettings(partial) {
+  const uid = opts.getUid?.();
+  const kept = unsaved ? remembered(uid) : null; // then all of them go, not only the one that changed
+  const got = await call("PUT", "/push/settings", kept ? { ...kept, ...partial, types: { ...kept.types, ...partial.types } } : partial);
+  unsaved = false;
+  remember(uid, got);
+  return got;
+}
 
 // The blocked and muted list, so they never push this person. Sent only when it
 // changed since the last send from this device, and only while push is on here.
@@ -169,8 +219,8 @@ export const savePushSettings = (partial) => call("PUT", "/push/settings", parti
 export async function syncQuiet(ids, force = false) {
   try {
     if (!force && (await pushState()) !== "on") return;
-    const list = [...new Set(ids)].sort().slice(0, MAX_QUIET);
-    const hash = await sha256(JSON.stringify(list));
+    const list = quietList(ids);
+    const hash = await quietHash(list);
     if (!force && stored(QUIET_KEY) === hash) return;
     await call("PUT", "/push/settings", { quiet: list });
     store(QUIET_KEY, hash);
@@ -183,23 +233,21 @@ export async function syncQuiet(ids, force = false) {
 // has a new address, which the service worker couldn't send without a token.
 // One that isn't this person's was left by whoever used this device before, and
 // goes, so it can't bring them that person's notifications.
-export async function resyncDevice() {
+// ids: everyone blocked or muted, sent with the device.
+export async function resyncDevice(ids) {
   try {
     const before = turnOns;
-    if ((await pushState()) !== "on") return;
+    if ((await deviceState()) !== "on") return;
     const sub = await currentSub();
     const uid = opts.getUid?.();
     if (!sub || !uid || turnOns !== before) return;
-    const last = owner();
-    if (last?.uid !== uid) {
+    if (!isMine(uid)) {
       disown();
+      unstore(CHOICES_KEY);
       await sub.unsubscribe();
       return;
     }
-    if (sub.endpoint === last.endpoint) return;
-    await call("POST", "/push/devices", device(sub));
-    own(uid, sub.endpoint);
-    unstore(QUIET_KEY); // the worker may have dropped the old list with the old address: send it again
+    if (sub.endpoint !== owner().endpoint) await register(sub, uid, ids);
   } catch (e) {
     console.warn("This device's push address wasn't updated:", e.message);
   }
@@ -213,6 +261,7 @@ export async function resyncDevice() {
 // stored goes first, and their subscription is never touched.
 async function forgetHere(remote) {
   disown();
+  unstore(CHOICES_KEY);
   const before = turnOns;
   const drop = async (sub) => {
     if (sub && turnOns === before && owner()?.endpoint !== sub.endpoint) await sub.unsubscribe();
